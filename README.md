@@ -9,7 +9,7 @@
 
 > **The native macOS APFS workspace engine, purpose-built for parallel AI coding agents and heavyweight builds.**
 >
-> Born while building the **Refactor** browser at [BeckHQ](https://github.com/beckhq), where running dozens of parallel coding agents alongside multi-gigabyte Chromium builds pushed macOS Spotlight (`mds_stores`), `fseventsd`, Time Machine local snapshots, and `rm -rf` teardown storms past their breaking point.
+> Born while building the [**Refactor**](https://refactorbrowser.com) browser at [BeckHQ](https://github.com/beckhq), where running dozens of parallel coding agents alongside multi-gigabyte Chromium builds pushed macOS Spotlight (`mds_stores`), `fseventsd`, Time Machine local snapshots, and `rm -rf` teardown storms past their breaking point.
 
 ```bash
 brew install beckhq/tap/caisson
