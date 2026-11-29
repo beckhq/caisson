@@ -240,14 +240,22 @@ fn detect_pnpm_major_version() -> Option<u32> {
     first.parse::<u32>().ok()
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
 /// Verify whether `cache_root` sits on a genuine mounted Caisson volume (rejecting stale
 /// unmounted directories under `/Volumes/*` and symlinks). For test overrides outside `/Volumes`,
-/// checks that the base directory exists without symlinks.
+/// checks that the base directory exists without user-planted symlinks (allowing macOS's standard
+/// `/var` -> `/private/var` and `/tmp` -> `/private/tmp` root symlinks).
 pub fn verify_cache_root_mounted(cache_root: &Path) -> bool {
-    // Reject symlinks on any existing prefix of `cache_root`.
+    // Reject symlinks on any existing prefix of `cache_root` (other than macOS root symlinks).
     let mut cur = PathBuf::new();
     for comp in cache_root.components() {
         cur.push(comp);
+        if is_macos_system_root_symlink(&cur) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
                 return false;
@@ -966,6 +974,9 @@ fn ensure_cache_subdir(dir: &Path) -> Result<()> {
     let mut cur = PathBuf::new();
     for comp in dir.components() {
         cur.push(comp);
+        if is_macos_system_root_symlink(&cur) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(CaissonError::Message(format!(
