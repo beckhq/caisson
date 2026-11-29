@@ -648,7 +648,7 @@ pub fn detect_unshielded_t3_worktrees(
             t3_dir.display()
         ),
         remediation: format!(
-            "Open T3 Code -> Settings -> Worktrees -> Worktree location and set it to `{}` (or run `caisson t3 setup`), then in Project Settings -> Scripts add `caisson wt hydrate` with \"Run when creating a worktree\" enabled.",
+            "Open T3 Code -> Settings -> Worktrees -> Worktree location and set it to `{}` (or run `caisson t3 setup`), then in Settings -> Projects -> Actions add `caisson wt hydrate` with \"Run automatically on worktree creation\" and \"Wait for it to finish before the agent starts\" enabled.",
             suggested.display()
         ),
     })

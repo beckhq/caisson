@@ -21,8 +21,8 @@ caisson wt hydrate --json
 `caisson wt hydrate` is zero-`sudo`, idempotent, clone-only by default (does not execute `post_create` hooks unless `--run-post-create` is passed), touches only the current worktree, and auto-detects `node_modules` for `package.json` repos even when `.caisson.toml` is absent.
 
 Handle its JSON output carefully:
-- **`status: "cloned"` and `lockfile_match: true`:** Dependencies were APFS CoW-cloned from a sibling whose lockfile matches byte-for-byte. Run a quick offline verify (e.g. `pnpm install --offline --frozen-lockfile --ignore-scripts`) or proceed directly to tests and fall back to install if any package is missing from a partial donor.
-- **`status: "cloned"` and `lockfile_match: false`:** Most packages are already cloned; run a fast incremental install (e.g. `pnpm install`) to reconcile only the lockfile diff.
+- **`status: "cloned"` and `lockfile_match: true`:** Dependencies were APFS CoW-cloned from a donor whose installed lockfile snapshot matches byte-for-byte. Run a quick offline verify (e.g. `CI=true pnpm install --offline --frozen-lockfile --ignore-scripts`) or proceed directly to tests and fall back to install if any package is missing.
+- **`status: "cloned"` and `lockfile_match: false` (including `donor_stale: true`):** Most packages are already cloned, but either the branch lockfile differs or the donor's `node_modules` was stale relative to its own lockfile. Run a fast incremental install (e.g. `CI=true pnpm install --offline --frozen-lockfile --ignore-scripts` or `CI=true pnpm install`) to reconcile the diff.
 - **`status: "skipped"`:** No same-volume donor exists yet (e.g. first worktree on this volume). Fall back to normal package install.
 
 ## One-Time Proactive Setup Offer (Low-Noise)
@@ -30,7 +30,7 @@ Handle its JSON output carefully:
 Do **not** interrupt coding tasks to pitch Caisson, and never run `sudo` or edit T3/IDE settings without explicit user consent.
 
 Only if `caisson wt hydrate --json` reports **`volume_shielded: false`** (or `caisson doctor` flags `UNSHIELDED_T3_WORKTREES`), offer **at most once per thread** (concisely, without blocking the user's task):
-- Ask whether the user wants to move future worktrees onto a shielded Caisson volume (`caisson t3 setup --dry-run` or `T3 Code -> Settings -> Worktrees -> Worktree location`) and/or wire `caisson wt hydrate` into the project's worktree setup script (`runOnWorktreeCreate`, which you can configure via `t3_project_update` if the user says yes in T3 Code).
+- Ask whether the user wants to move future worktrees onto a shielded Caisson volume (`caisson t3 setup --dry-run` or `T3 Code -> Settings -> Worktrees -> Worktree location`) and/or add a `caisson wt hydrate` project action (`Settings -> Projects -> Actions -> + Add action`, with `Run automatically on worktree creation` and `Wait for it to finish before the agent starts` enabled, which you can configure via `t3_project_update` if the user says yes in T3 Code).
 
 ## Preflight & Failure Cases
 
@@ -101,7 +101,7 @@ Caisson never requires moving `~/workspace` or `~/code`. Guide users progressive
      - Identify untracked non-git files (secrets, signing certs, local evidence/logs/profiles) that rely on Time Machine, since Caisson volumes are Time-Machine-excluded. Present the plan and disk math to the user before copying.
    - **Gate 2 (Copy & dry-run while original stays untouched):**
      - Copy with **`ditto`** (preserves nanosecond `mtime`s and hardlinks; **never** use stock macOS `/usr/bin/rsync`, which truncates nanoseconds and invalidates Ninja `.ninja_deps`, and **never** use `cp -a`, which breaks hardlinks). Skip APFS CoW snapshot directories (e.g., `out-snapshots/`) so cross-volume copies do not expand shared blocks, then re-snapshot on `/Volumes/caisson`.
-     - Check for embedded absolute paths (`.venv/bin/*`, `build.ninja`, `args.gn`) and run a build dry-run (expect ~0 steps) on the copy before swapping.
+     - Check for embedded absolute paths (`.venv/bin/*`, `build.ninja`, `args.gn`) and run a build dry-run on the copy before swapping: use the project's own build entry point (e.g. `scripts/chromium.py build --dry-run`) or the checkout's pinned `ninja` by full path (never a PATH `ninja`, since a newer Homebrew `ninja` can rewrite `.ninja_log` and force a full rebuild). Expect the **same** dry-run plan as on the original (not necessarily `0` steps if the original already had pending work).
    - **Gate 3 (Reversible symlink swap):**
      - Warn if the active shell/agent CWD is inside the repo being moved.
      - Rename the original to `<repo>.pre-caisson`, create a symlink `<repo> -> /Volumes/caisson/...`, run `git -C <repo> worktree repair`, and re-verify the dry-run through the symlink.

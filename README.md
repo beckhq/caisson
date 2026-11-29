@@ -395,7 +395,7 @@ Run `caisson setup` or `caisson agent install` (never as `root`) to install skil
 
 For host-managed worktree tools like **T3 Code**:
 1. Run `caisson setup` or `caisson t3 setup --dry-run` (or open **T3 Code -> Settings -> Worktrees -> Worktree location** and point it to `/Volumes/<your-caisson-volume>/t3-worktrees`).
-2. *(Optional, for JS/TS repos)* Open **Project Settings -> Scripts**, add `caisson wt hydrate`, and enable **"Run when creating a worktree"**. No `.caisson.toml` is required for `node_modules` repos (add `.caisson.toml` for custom `cow_copy` paths or opt-in `copy_files`), and Caisson ranks sibling donors by lockfile match (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`) while keeping default hydration strictly clone-only.
+2. *(Optional, for JS/TS repos)* Open **Settings -> Projects -> Actions -> + Add action**, set command `caisson wt hydrate`, and enable **"Run automatically on worktree creation"** and **"Wait for it to finish before the agent starts"**. No `.caisson.toml` is required for `node_modules` repos (add `.caisson.toml` for custom `cow_copy` paths or opt-in `copy_files`), and Caisson ranks sibling donors by verified installed lockfile match (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`) while keeping default hydration strictly clone-only.
 3. Run `sudo caisson daemon install` once (and re-run it after upgrading `caisson` to refresh the root-owned daemon binary and plist); `dev.caisson.mount` uses `RunAtLoad` + `StartOnMount` so shields and `noatime` persist across reboots and external SSD reconnects.
 
 ---

@@ -891,7 +891,13 @@ fn wt_hydrate_zero_config_auto_detects_and_prefers_matching_lockfile_donor() {
     );
 
     fs::create_dir_all(wt_match.join("node_modules/a")).unwrap();
+    fs::create_dir_all(wt_match.join("node_modules/.pnpm")).unwrap();
     fs::write(wt_match.join("node_modules/a/ver.txt"), "from-matching-v1").unwrap();
+    fs::copy(
+        wt_match.join("pnpm-lock.yaml"),
+        wt_match.join("node_modules/.pnpm/lock.yaml"),
+    )
+    .unwrap();
 
     // Make donor-v2 newer AND with a different lockfile.
     fs::write(
@@ -900,9 +906,15 @@ fn wt_hydrate_zero_config_auto_detects_and_prefers_matching_lockfile_donor() {
     )
     .unwrap();
     fs::create_dir_all(wt_mismatch.join("node_modules/a")).unwrap();
+    fs::create_dir_all(wt_mismatch.join("node_modules/.pnpm")).unwrap();
     fs::write(
         wt_mismatch.join("node_modules/a/ver.txt"),
         "from-mismatched-v2",
+    )
+    .unwrap();
+    fs::copy(
+        wt_mismatch.join("pnpm-lock.yaml"),
+        wt_mismatch.join("node_modules/.pnpm/lock.yaml"),
     )
     .unwrap();
 
@@ -1114,6 +1126,10 @@ fn v017_copy_files_missing_env_fallback_install_and_setup_non_tty() {
     assert_eq!(dry_json["fallback_install"]["reason"], "no-donor");
     let fb_cmd = dry_json["fallback_install"]["command"].as_str().unwrap();
     assert!(
+        fb_cmd.starts_with("CI=true pnpm "),
+        "pnpm fallback must set CI=true for non-TTY shells: {fb_cmd}"
+    );
+    assert!(
         fb_cmd.contains("--offline"),
         "must enforce --offline: {fb_cmd}"
     );
@@ -1215,9 +1231,15 @@ fn v020_wt_seed_auto_seed_on_rm_and_cache_lifecycle() {
     let add1_json: Value = serde_json::from_slice(&add1.stdout).unwrap();
     let wt1_path = PathBuf::from(add1_json["path"].as_str().unwrap());
     fs::create_dir_all(wt1_path.join("node_modules/left-pad")).unwrap();
+    fs::create_dir_all(wt1_path.join("node_modules/.pnpm")).unwrap();
     fs::write(
         wt1_path.join("node_modules/left-pad/index.js"),
         "module.exports = 'v1';\n",
+    )
+    .unwrap();
+    fs::copy(
+        wt1_path.join("pnpm-lock.yaml"),
+        wt1_path.join("node_modules/.pnpm/lock.yaml"),
     )
     .unwrap();
 
@@ -1393,4 +1415,98 @@ fn v020_wt_seed_auto_seed_on_rm_and_cache_lifecycle() {
     assert!(cache_reset.status.success());
     let pnpm_rc_after = fs::read_to_string(&pnpm_rc).unwrap();
     assert!(!pnpm_rc_after.contains("store-dir="));
+}
+
+#[test]
+fn v021_stale_donor_detection_donor_ranking_and_seed_guard() {
+    let sandbox = tempdir().unwrap();
+    let repo_dir = sandbox.path().join("stale-donor-repo");
+    let caisson_root = sandbox.path().join("caisson-root");
+    let external_wt_root = sandbox.path().join("external-wts");
+    let config_path = sandbox.path().join("config.toml");
+    fs::create_dir_all(&caisson_root).unwrap();
+    fs::create_dir_all(&external_wt_root).unwrap();
+    fs::write(
+        &config_path,
+        "[quotas]\nmin_host_free = \"0G\"\nsoft_disk_limit = \"100G\"\n",
+    )
+    .unwrap();
+
+    init_sample_repo(&repo_dir);
+    let lock_old = "lockfileVersion: '9.0'\n# old without jsdom\n";
+    let lock_new = "lockfileVersion: '9.0'\n# new with jsdom\n";
+    fs::write(repo_dir.join("package.json"), r#"{"name":"stale-demo"}"#).unwrap();
+    fs::write(repo_dir.join("pnpm-lock.yaml"), lock_new).unwrap();
+    run_git(&repo_dir, &["add", "package.json", "pnpm-lock.yaml"]);
+    run_git(&repo_dir, &["commit", "-m", "add lockfile with jsdom"]);
+
+    // Main checkout has the NEW checked-in pnpm-lock.yaml, but STALE node_modules installed from
+    // `lock_old` (missing `jsdom`).
+    fs::create_dir_all(repo_dir.join("node_modules/.pnpm")).unwrap();
+    fs::create_dir_all(repo_dir.join("node_modules/a")).unwrap();
+    fs::write(repo_dir.join("node_modules/a/ver.txt"), "from-stale-main").unwrap();
+    fs::write(repo_dir.join("node_modules/.pnpm/lock.yaml"), lock_old).unwrap();
+
+    // 1. Hydrating a fresh worktree when only stale main exists must report
+    //    `lockfile_match: false` AND `donor_stale: true` (never a false-positive match!).
+    let wt1 = external_wt_root.join("wt-from-stale");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", "-b", "b-stale-1", wt1.to_str().unwrap()],
+    );
+    let hyd1 = run_caisson(
+        &wt1,
+        &caisson_root,
+        &config_path,
+        &["wt", "hydrate", "--json"],
+    );
+    assert!(
+        hyd1.status.success(),
+        "hydrate from stale donor failed: {}",
+        String::from_utf8_lossy(&hyd1.stderr)
+    );
+    let hyd1_json: Value = serde_json::from_slice(&hyd1.stdout).unwrap();
+    assert_eq!(hyd1_json["cow_clones"][0]["status"], "cloned");
+    assert_eq!(hyd1_json["cow_clones"][0]["lockfile_match"], false);
+    assert_eq!(hyd1_json["cow_clones"][0]["donor_stale"], true);
+
+    // 2. `wt seed` from a stale worktree (even clean git status) must refuse without `--force`.
+    let seed_stale = run_caisson(&wt1, &caisson_root, &config_path, &["wt", "seed", "--json"]);
+    assert!(
+        !seed_stale.status.success(),
+        "wt seed must refuse stale node_modules without --force"
+    );
+    let seed_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&seed_stale.stdout),
+        String::from_utf8_lossy(&seed_stale.stderr)
+    );
+    assert!(
+        seed_err.contains("stale `node_modules`"),
+        "expected stale node_modules refusal, got: {seed_err}"
+    );
+
+    // 3. Reconcile wt1's installed snapshot so wt1 is a FRESH sibling donor; a new worktree wt2
+    //    must skip stale main and clone from fresh wt1 with `lockfile_match: true` and no `donor_stale`.
+    fs::create_dir_all(wt1.join("node_modules/jsdom")).unwrap();
+    fs::write(wt1.join("node_modules/jsdom/index.js"), "ok").unwrap();
+    fs::write(wt1.join("node_modules/.pnpm/lock.yaml"), lock_new).unwrap();
+
+    let wt2 = external_wt_root.join("wt-from-fresh");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", "-b", "b-fresh-2", wt2.to_str().unwrap()],
+    );
+    let hyd2 = run_caisson(
+        &wt2,
+        &caisson_root,
+        &config_path,
+        &["wt", "hydrate", "--json"],
+    );
+    assert!(hyd2.status.success());
+    let hyd2_json: Value = serde_json::from_slice(&hyd2.stdout).unwrap();
+    assert_eq!(hyd2_json["cow_clones"][0]["status"], "cloned");
+    assert_eq!(hyd2_json["cow_clones"][0]["lockfile_match"], true);
+    assert!(hyd2_json["cow_clones"][0].get("donor_stale").is_none());
+    assert!(wt2.join("node_modules/jsdom/index.js").is_file());
 }

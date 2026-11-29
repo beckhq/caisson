@@ -41,6 +41,8 @@ pub struct CowCloneOutcome {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lockfile_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub donor_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -748,22 +750,180 @@ fn read_regular_file_nofollow_bounded(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockfileCheck {
+    lockfile_match: Option<bool>,
+    donor_stale: bool,
+}
+
+fn read_nested_regular_file_nofollow_bounded(root: &Path, rel: &Path) -> Option<Vec<u8>> {
+    ensure_no_symlink_escape(root, rel).ok()?;
+    read_regular_file_nofollow_bounded(&root.join(rel))
+}
+
+fn npm_pkg_entry_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    ["version", "integrity", "resolved"]
+        .iter()
+        .all(|field| a.get(*field) == b.get(*field))
+}
+
+/// Compare an npm lockfile (`package-lock.json` / `npm-shrinkwrap.json`, lockfileVersion >= 2)
+/// against a donor's installed `node_modules/.package-lock.json`.
+/// Returns `None` for legacy v1 lockfiles (no `"packages"` object) or malformed JSON.
+fn npm_hidden_lock_matches(lock_bytes: &[u8], hidden_bytes: &[u8]) -> Option<bool> {
+    let lock_json: serde_json::Value = serde_json::from_slice(lock_bytes).ok()?;
+    let hidden_json: serde_json::Value = serde_json::from_slice(hidden_bytes).ok()?;
+    let lock_pkgs = lock_json.get("packages")?.as_object()?;
+    let hidden_pkgs = hidden_json.get("packages")?.as_object()?;
+
+    // 1. Every required installed package in the target lockfile must be present in the hidden
+    //    lockfile with matching version/integrity/resolved. Optional, peer, bundled, and workspace
+    //    link entries may legitimately be absent from `.package-lock.json` on this platform.
+    for (pkg_path, lock_meta) in lock_pkgs {
+        if pkg_path.is_empty() || !pkg_path.starts_with("node_modules/") {
+            continue;
+        }
+        let skippable = lock_meta.get("optional").and_then(|v| v.as_bool()) == Some(true)
+            || lock_meta.get("devOptional").and_then(|v| v.as_bool()) == Some(true)
+            || lock_meta.get("peer").and_then(|v| v.as_bool()) == Some(true)
+            || lock_meta.get("link").and_then(|v| v.as_bool()) == Some(true)
+            || lock_meta.get("inBundle").and_then(|v| v.as_bool()) == Some(true);
+        if skippable {
+            continue;
+        }
+        let Some(hidden_meta) = hidden_pkgs.get(pkg_path) else {
+            return Some(false);
+        };
+        if !npm_pkg_entry_matches(lock_meta, hidden_meta) {
+            return Some(false);
+        }
+    }
+
+    // 2. Every concrete package recorded in `node_modules/.package-lock.json` must also exist in
+    //    the target lockfile with matching version/integrity/resolved (catches extra stale
+    //    packages and mismatched optional packages that were installed).
+    for (pkg_path, hidden_meta) in hidden_pkgs {
+        if pkg_path.is_empty() {
+            continue;
+        }
+        if hidden_meta.get("link").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(lock_meta) = lock_pkgs.get(pkg_path) else {
+            return Some(false);
+        };
+        if !npm_pkg_entry_matches(lock_meta, hidden_meta) {
+            return Some(false);
+        }
+    }
+
+    Some(true)
+}
+
+fn npm_lock_has_packages_object(lock_bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(lock_bytes)
+        .ok()
+        .and_then(|v| v.get("packages").map(|p| p.is_object()))
+        .unwrap_or(false)
+}
+
 /// Compare lockfile contents between `donor_root` and `target_wt` for standard dependency entries.
-/// Returns `None` when the entry has no known lockfile present in `target_wt`, `Some(true)` on
-/// exact byte-for-byte match (regular non-symlink files), and `Some(false)` otherwise.
-fn check_lockfile_match(entry: &str, donor_root: &Path, target_wt: &Path) -> Option<bool> {
+/// For `node_modules` managed by `pnpm` or `npm` (lockfileVersion >= 2), validates against what
+/// the donor actually installed (`node_modules/.pnpm/lock.yaml` or `node_modules/.package-lock.json`)
+/// so a stale donor whose checked-in lockfile happens to match does not report `lockfile_match: true`.
+fn check_lockfile_match(entry: &str, donor_root: &Path, target_wt: &Path) -> LockfileCheck {
     let lockfiles = lockfiles_for_entry(entry);
-    let target_lock = lockfiles.iter().find(|&&name| {
+    let Some(target_lock) = lockfiles.iter().find(|&&name| {
         fs::symlink_metadata(target_wt.join(name))
             .map(|m| !m.file_type().is_symlink() && m.is_file())
             .unwrap_or(false)
-    })?;
-    let target_bytes = read_regular_file_nofollow_bounded(&target_wt.join(target_lock))?;
-    let Some(donor_bytes) = read_regular_file_nofollow_bounded(&donor_root.join(target_lock))
-    else {
-        return Some(false);
+    }) else {
+        return LockfileCheck {
+            lockfile_match: None,
+            donor_stale: false,
+        };
     };
-    Some(donor_bytes == target_bytes)
+    let Some(target_bytes) = read_regular_file_nofollow_bounded(&target_wt.join(target_lock))
+    else {
+        return LockfileCheck {
+            lockfile_match: None,
+            donor_stale: false,
+        };
+    };
+    let donor_checked_in = read_regular_file_nofollow_bounded(&donor_root.join(target_lock));
+    let checked_in_matches = donor_checked_in.as_deref() == Some(target_bytes.as_slice());
+
+    match (entry.trim_matches('/'), *target_lock) {
+        ("node_modules", "pnpm-lock.yaml") => {
+            let installed = read_nested_regular_file_nofollow_bounded(
+                donor_root,
+                Path::new("node_modules/.pnpm/lock.yaml"),
+            );
+            match installed {
+                Some(installed_bytes) => {
+                    if installed_bytes == target_bytes {
+                        LockfileCheck {
+                            lockfile_match: Some(true),
+                            donor_stale: false,
+                        }
+                    } else {
+                        let donor_self_matches =
+                            donor_checked_in.as_deref() == Some(installed_bytes.as_slice());
+                        LockfileCheck {
+                            lockfile_match: Some(false),
+                            donor_stale: donor_checked_in.is_some() && !donor_self_matches,
+                        }
+                    }
+                }
+                None => LockfileCheck {
+                    lockfile_match: Some(false),
+                    donor_stale: donor_checked_in.is_some(),
+                },
+            }
+        }
+        ("node_modules", "package-lock.json" | "npm-shrinkwrap.json") => {
+            if !npm_lock_has_packages_object(&target_bytes) {
+                return LockfileCheck {
+                    lockfile_match: Some(checked_in_matches),
+                    donor_stale: false,
+                };
+            }
+            let hidden = read_nested_regular_file_nofollow_bounded(
+                donor_root,
+                Path::new("node_modules/.package-lock.json"),
+            );
+            match hidden {
+                Some(hidden_bytes) => match npm_hidden_lock_matches(&target_bytes, &hidden_bytes) {
+                    Some(true) => LockfileCheck {
+                        lockfile_match: Some(true),
+                        donor_stale: false,
+                    },
+                    Some(false) => {
+                        let donor_self_matches = donor_checked_in
+                            .as_deref()
+                            .and_then(|d| npm_hidden_lock_matches(d, &hidden_bytes))
+                            .unwrap_or(false);
+                        LockfileCheck {
+                            lockfile_match: Some(false),
+                            donor_stale: donor_checked_in.is_some() && !donor_self_matches,
+                        }
+                    }
+                    None => LockfileCheck {
+                        lockfile_match: Some(false),
+                        donor_stale: donor_checked_in.is_some(),
+                    },
+                },
+                None => LockfileCheck {
+                    lockfile_match: Some(false),
+                    donor_stale: donor_checked_in.is_some(),
+                },
+            }
+        }
+        _ => LockfileCheck {
+            lockfile_match: Some(checked_in_matches),
+            donor_stale: false,
+        },
+    }
 }
 
 /// Zero-config dependency auto-detection when a repository has no `.caisson.toml`.
@@ -813,6 +973,7 @@ fn cow_clone_from_candidates(
                 status: "skipped".to_string(),
                 detail: Some(e.to_string()),
                 lockfile_match: None,
+                donor_stale: None,
             };
         }
     };
@@ -825,6 +986,7 @@ fn cow_clone_from_candidates(
             status: "skipped".to_string(),
             detail: Some(e.to_string()),
             lockfile_match: None,
+            donor_stale: None,
         };
     }
 
@@ -836,6 +998,7 @@ fn cow_clone_from_candidates(
             status: "skipped".to_string(),
             detail: Some("already exists in worktree".to_string()),
             lockfile_match: None,
+            donor_stale: None,
         };
     }
 
@@ -843,7 +1006,7 @@ fn cow_clone_from_candidates(
     // evaluating/cloning from a warm-cache seed so a concurrent `RENAME_SWAP` cannot produce a
     // mismatched lockfile + dependency view.
     let mut seed_locks: Vec<SeedLock> = Vec::new();
-    let valid_donors: Vec<(&PathBuf, PathBuf, Option<bool>)> = candidate_roots
+    let valid_donors: Vec<(&PathBuf, PathBuf, LockfileCheck)> = candidate_roots
         .iter()
         .filter_map(|root| {
             if !root.is_dir() {
@@ -872,18 +1035,18 @@ fn cow_clone_from_candidates(
             if !same_volume(&candidate, target_wt).unwrap_or(false) {
                 return None;
             }
-            let lf_match = check_lockfile_match(entry, root, target_wt);
-            Some((root, candidate, lf_match))
+            let lf_check = check_lockfile_match(entry, root, target_wt);
+            Some((root, candidate, lf_check))
         })
         .collect();
 
     let selected = valid_donors
         .iter()
-        .find(|(_, _, lf)| *lf == Some(true))
+        .find(|(_, _, chk)| chk.lockfile_match == Some(true))
         .or_else(|| valid_donors.first())
-        .map(|(_, path, lf)| (path.clone(), *lf));
+        .map(|(_, path, chk)| (path.clone(), *chk));
 
-    let Some((donor_path, lockfile_match)) = selected else {
+    let Some((donor_path, lf_check)) = selected else {
         let cross_volume_exists = cross_volume_roots
             .iter()
             .any(|root| fs::symlink_metadata(root.join(&rel)).is_ok());
@@ -901,7 +1064,23 @@ fn cow_clone_from_candidates(
             status: "skipped".to_string(),
             detail: Some(detail),
             lockfile_match: None,
+            donor_stale: None,
         };
+    };
+
+    let lockfile_match = lf_check.lockfile_match;
+    let donor_stale = if lf_check.donor_stale {
+        Some(true)
+    } else {
+        None
+    };
+    let stale_detail = if lf_check.donor_stale {
+        Some(
+            "donor node_modules does not match its lockfile (stale donor); run package install to reconcile"
+                .to_string(),
+        )
+    } else {
+        None
     };
 
     if dry_run {
@@ -909,8 +1088,9 @@ fn cow_clone_from_candidates(
             entry: entry.to_string(),
             source: Some(donor_path.display().to_string()),
             status: "planned".to_string(),
-            detail: None,
+            detail: stale_detail,
             lockfile_match,
+            donor_stale,
         };
     }
 
@@ -922,6 +1102,7 @@ fn cow_clone_from_candidates(
                 status: "failed".to_string(),
                 detail: Some(e.to_string()),
                 lockfile_match,
+                donor_stale,
             };
         }
         // Verify canonical destination parent stays strictly inside canonical target_wt.
@@ -932,6 +1113,7 @@ fn cow_clone_from_candidates(
                 status: "failed".to_string(),
                 detail: Some("failed to canonicalize target worktree".to_string()),
                 lockfile_match,
+                donor_stale,
             };
         };
         let Ok(canon_parent) = fs::canonicalize(parent) else {
@@ -941,6 +1123,7 @@ fn cow_clone_from_candidates(
                 status: "failed".to_string(),
                 detail: Some("failed to canonicalize destination parent".to_string()),
                 lockfile_match,
+                donor_stale,
             };
         };
         if !canon_parent.starts_with(&canon_wt) {
@@ -950,6 +1133,7 @@ fn cow_clone_from_candidates(
                 status: "skipped".to_string(),
                 detail: Some("destination parent escapes worktree root".to_string()),
                 lockfile_match,
+                donor_stale,
             };
         }
     }
@@ -959,8 +1143,9 @@ fn cow_clone_from_candidates(
             entry: entry.to_string(),
             source: Some(donor_path.display().to_string()),
             status: "cloned".to_string(),
-            detail: None,
+            detail: stale_detail,
             lockfile_match,
+            donor_stale,
         },
         Err(e) => CowCloneOutcome {
             entry: entry.to_string(),
@@ -968,6 +1153,7 @@ fn cow_clone_from_candidates(
             status: "failed".to_string(),
             detail: Some(e.to_string()),
             lockfile_match,
+            donor_stale,
         },
     }
 }
@@ -1205,6 +1391,22 @@ pub fn wt_seed(config: &CaissonConfig, opts: &WtSeedOptions) -> Result<WtSeedRep
             seeded_lockfiles: Vec::new(),
             skipped_entries: Vec::new(),
         });
+    }
+
+    // Refuse publishing a stale `node_modules` into the shared warm cache unless `--force` is set.
+    if !opts.force {
+        for entry in &cow_entries {
+            if entry.trim_matches('/') == "node_modules" && target_wt.join("node_modules").is_dir()
+            {
+                let chk = check_lockfile_match(entry, &target_wt, &target_wt);
+                if chk.donor_stale {
+                    return Err(CaissonError::Message(format!(
+                        "refusing to seed warm cache from stale `node_modules` in '{}' (installed lockfile snapshot does not match checked-in lockfile); run package install first or pass `--force`",
+                        target_wt.display()
+                    )));
+                }
+            }
+        }
     }
 
     seed_worktree_into_cache(
@@ -1869,7 +2071,11 @@ fn maybe_run_fallback_install(
         }));
     };
 
-    let cmd_display = format!("{pm} {}", args.join(" "));
+    let cmd_display = if pm == "pnpm" {
+        format!("CI=true {pm} {}", args.join(" "))
+    } else {
+        format!("{pm} {}", args.join(" "))
+    };
     if dry_run {
         return Ok(Some(FallbackInstallOutcome {
             package_manager: pm.to_string(),
@@ -1882,7 +2088,13 @@ fn maybe_run_fallback_install(
 
     let nm_path = target_wt.join("node_modules");
     let had_nm_before = nm_path.exists();
-    let out = Command::new(pm).args(args).current_dir(target_wt).output();
+    let mut cmd = Command::new(pm);
+    cmd.args(args).current_dir(target_wt);
+    if pm == "pnpm" {
+        // Prevent `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` in non-interactive shells/agents.
+        cmd.env("CI", "true");
+    }
+    let out = cmd.output();
     match out {
         Ok(o) if o.status.success() => Ok(Some(FallbackInstallOutcome {
             package_manager: pm.to_string(),
@@ -2325,4 +2537,170 @@ pub fn run_gc(config: &CaissonConfig, repo_path: Option<&Path>) -> Result<GcRepo
         pruned_repos,
         removed_empty_repo_dirs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn pnpm_lockfile_match_validates_installed_snapshot_and_detects_stale_donor() {
+        let dir = tempdir().unwrap();
+        let donor = dir.path().join("donor");
+        let target = dir.path().join("target");
+        fs::create_dir_all(donor.join("node_modules/.pnpm")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let lock_v1 = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n# v1\n";
+        let lock_v2 = "lockfileVersion: '9.0'\nimporters:\n  .: { jsdom: 25.0.0 }\n# v2\n";
+
+        // 1. Fresh donor: checked-in == installed == target -> match=true, stale=false
+        fs::write(donor.join("pnpm-lock.yaml"), lock_v2).unwrap();
+        fs::write(donor.join("node_modules/.pnpm/lock.yaml"), lock_v2).unwrap();
+        fs::write(target.join("pnpm-lock.yaml"), lock_v2).unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(true),
+                donor_stale: false,
+            }
+        );
+
+        // 2. Stale donor: checked-in == target (v2), but installed node_modules is still v1
+        //    -> match=false, donor_stale=true (exact repro of stale main checkout after git pull)
+        fs::write(donor.join("node_modules/.pnpm/lock.yaml"), lock_v1).unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: true,
+            }
+        );
+
+        // 3. Genuine branch diff: donor checked-in == donor installed (v1), target is v2
+        //    -> match=false, donor_stale=false
+        fs::write(donor.join("pnpm-lock.yaml"), lock_v1).unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: false,
+            }
+        );
+
+        // 4. Missing installed snapshot (`node_modules/.pnpm/lock.yaml` absent): fails closed
+        fs::write(donor.join("pnpm-lock.yaml"), lock_v2).unwrap();
+        fs::remove_file(donor.join("node_modules/.pnpm/lock.yaml")).unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: true,
+            }
+        );
+
+        // 5. Symlinked `.pnpm/lock.yaml` must be rejected (O_NOFOLLOW / symlink escape guard)
+        std::os::unix::fs::symlink(
+            target.join("pnpm-lock.yaml"),
+            donor.join("node_modules/.pnpm/lock.yaml"),
+        )
+        .unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: true,
+            }
+        );
+    }
+
+    #[test]
+    fn npm_lockfile_match_validates_hidden_lockfile_with_optional_packages() {
+        let dir = tempdir().unwrap();
+        let donor = dir.path().join("donor");
+        let target = dir.path().join("target");
+        fs::create_dir_all(donor.join("node_modules")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let lock_v2 = r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": { "name": "demo" },
+    "node_modules/a": { "version": "1.0.0", "resolved": "https://r/a.tgz", "integrity": "sha512-aaa" },
+    "node_modules/jsdom": { "version": "25.0.0", "resolved": "https://r/jsdom.tgz", "integrity": "sha512-jsd" },
+    "node_modules/win32-only": { "version": "1.0.0", "optional": true, "resolved": "https://r/w.tgz", "integrity": "sha512-w" }
+  }
+}"#;
+        let hidden_fresh = r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/a": { "version": "1.0.0", "resolved": "https://r/a.tgz", "integrity": "sha512-aaa" },
+    "node_modules/jsdom": { "version": "25.0.0", "resolved": "https://r/jsdom.tgz", "integrity": "sha512-jsd" }
+  }
+}"#;
+        let hidden_missing_jsdom = r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/a": { "version": "1.0.0", "resolved": "https://r/a.tgz", "integrity": "sha512-aaa" }
+  }
+}"#;
+        let hidden_extra_stale_pkg = r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/a": { "version": "1.0.0", "resolved": "https://r/a.tgz", "integrity": "sha512-aaa" },
+    "node_modules/jsdom": { "version": "25.0.0", "resolved": "https://r/jsdom.tgz", "integrity": "sha512-jsd" },
+    "node_modules/old-removed": { "version": "0.1.0", "resolved": "https://r/old.tgz", "integrity": "sha512-old" }
+  }
+}"#;
+
+        fs::write(target.join("package-lock.json"), lock_v2).unwrap();
+        fs::write(donor.join("package-lock.json"), lock_v2).unwrap();
+
+        // 1. Fresh npm donor (optional platform package legitimately omitted from hidden lockfile)
+        fs::write(donor.join("node_modules/.package-lock.json"), hidden_fresh).unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(true),
+                donor_stale: false,
+            }
+        );
+
+        // 2. Stale npm donor missing required `jsdom`
+        fs::write(
+            donor.join("node_modules/.package-lock.json"),
+            hidden_missing_jsdom,
+        )
+        .unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: true,
+            }
+        );
+
+        // 3. Stale npm donor with leftover removed package
+        fs::write(
+            donor.join("node_modules/.package-lock.json"),
+            hidden_extra_stale_pkg,
+        )
+        .unwrap();
+        assert_eq!(
+            check_lockfile_match("node_modules", &donor, &target),
+            LockfileCheck {
+                lockfile_match: Some(false),
+                donor_stale: true,
+            }
+        );
+    }
 }

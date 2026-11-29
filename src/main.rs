@@ -1185,10 +1185,15 @@ fn dispatch(cli: Cli) -> Result<()> {
                             );
                         } else {
                             for c in &report.cow_clones {
-                                let lf_note = match c.lockfile_match {
-                                    Some(true) => " (lockfile match)",
-                                    Some(false) => " (lockfile differs: run incremental install)",
-                                    None => "",
+                                let lf_note = match (c.lockfile_match, c.donor_stale) {
+                                    (Some(true), _) => " (lockfile match)",
+                                    (Some(false), Some(true)) => {
+                                        " (donor node_modules stale vs lockfile: run install)"
+                                    }
+                                    (Some(false), _) => {
+                                        " (lockfile differs: run incremental install)"
+                                    }
+                                    (None, _) => "",
                                 };
                                 match c.status.as_str() {
                                     "cloned" => println!(

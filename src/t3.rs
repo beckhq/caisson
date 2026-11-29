@@ -95,8 +95,8 @@ pub fn format_t3_next_steps(recommended_dir: &Path) -> String {
         "T3 Code detected:\n\
          1. Open T3 Code -> Settings -> Worktrees -> Worktree location:\n\
             set to `{}` (or run `caisson t3 setup`)\n\
-         2. (Optional, for Node/Python repos) Project Settings -> Scripts:\n\
-            add `caisson wt hydrate` and enable \"Run when creating a worktree\"",
+         2. (Optional, for Node/Python repos) Settings -> Projects -> Actions -> + Add action:\n\
+            command `caisson wt hydrate`, enable \"Run automatically on worktree creation\" and \"Wait for it to finish before the agent starts\"",
         recommended_dir.display()
     )
 }
@@ -227,7 +227,7 @@ pub fn run_t3_setup(
     let already_set = previous.as_deref() == Some(target_str.as_str());
 
     let project_script_hint =
-        "Project Settings -> Scripts -> command `caisson wt hydrate` -> toggle \"Run when creating a worktree\""
+        "Settings -> Projects -> Actions -> + Add action -> command `caisson wt hydrate` -> enable \"Run automatically on worktree creation\" and \"Wait for it to finish before the agent starts\""
             .to_string();
     let ui_path_hint =
         format!("T3 Code -> Settings -> Worktrees -> Worktree location = `{target_str}`");

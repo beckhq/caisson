@@ -59,7 +59,7 @@ Most developers never need to move `~/workspace` or `~/code`. Moving an individu
      ditto ~/workspace/my-heavy-repo /Volumes/caisson/workspace/my-heavy-repo
      ```
    - *(If your tree contains APFS CoW snapshot directories like `out-snapshots/`, skip them during cross-volume copies so they are not expanded into full duplicate copies, and take fresh snapshots on `/Volumes/caisson`.)*
-3. **Verify before swapping:** Run your build dry-run (e.g., `ninja -n`) on the copy and confirm ~0 rebuild steps.
+3. **Verify before swapping:** Run a build dry-run on the copy using the project's own build entry point (or the checkout's pinned `ninja` binary by full path; **never** a PATH `ninja`, since a newer Homebrew `ninja` can rewrite `.ninja_log` and force a full rebuild). Expect the **same** dry-run plan as on the original (not necessarily `0` steps if the original already had pending work).
 4. **Swap behind a symlink and repair worktrees:**
    ```bash
    mv ~/workspace/my-heavy-repo ~/workspace/my-heavy-repo.pre-caisson
