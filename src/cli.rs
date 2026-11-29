@@ -47,6 +47,10 @@ pub enum Commands {
         #[arg(long)]
         no_t3: bool,
 
+        /// Skip shared package/build cache redirection prompt (`pnpm`, `uv`, `npm`, `sccache`, `go`).
+        #[arg(long)]
+        no_caches: bool,
+
         /// Skip the live `syspolicyd` 2-binary exec latency probe.
         #[arg(long)]
         no_probe: bool,
@@ -95,14 +99,24 @@ pub enum Commands {
         no_agents: bool,
     },
 
-    /// Manage dedicated Tier-2 APFS volumes (create, ls, shield, destroy).
+    /// Manage dedicated Tier-2 APFS volumes (create, ls, adopt, shield, destroy).
     Vol {
         #[command(subcommand)]
         action: VolCommands,
     },
 
     /// Show overall Caisson status: container capacity, volumes, shields, daemon, and quotas.
-    Status,
+    Status {
+        /// Compute per-bucket disk usage (`worktrees/`, `t3-worktrees/`, `caches/`, `cache/`, `.trash/`).
+        #[arg(long)]
+        breakdown: bool,
+    },
+
+    /// Manage shared concurrency-safe package & build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) on Caisson.
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
 
     /// Manage the one-shot boot LaunchDaemon (`/Library/LaunchDaemons/dev.caisson.mount.plist`).
     Daemon {
@@ -414,6 +428,78 @@ pub enum WtCommands {
         #[arg(long)]
         fallback_install: bool,
     },
+
+    /// Snapshot this worktree's dependency directories and lockfiles into the same-volume warm CoW cache.
+    Seed {
+        /// Path inside the hydrated git worktree (defaults to current working directory).
+        #[arg(long)]
+        path: Option<PathBuf>,
+
+        /// Allow seeding from a worktree with uncommitted changes.
+        #[arg(long)]
+        force: bool,
+
+        /// Preview planned seed paths without writing to the warm cache.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommands {
+    /// Inspect detected package/build tools, active cache paths, and legacy caches on `/`.
+    Status {
+        /// Skip `du -skx` directory sizing for instant output.
+        #[arg(long)]
+        fast: bool,
+    },
+
+    /// Redirect concurrency-safe package/build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) onto a Caisson volume (zero sudo).
+    Setup {
+        /// Specific tool IDs to configure (e.g. `pnpm`, `uv`, `npm`, `sccache`, `go`).
+        tools: Vec<String>,
+
+        /// Configure all detected tools without prompting.
+        #[arg(long)]
+        all: bool,
+
+        /// Explicit cache root override (defaults to `<caisson_root>/caches`).
+        #[arg(long)]
+        root: Option<PathBuf>,
+
+        /// Overwrite existing non-Caisson custom cache paths in native tool configs.
+        #[arg(long)]
+        force: bool,
+
+        /// Preview planned config changes without writing files.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Skip interactive selection prompt and apply detected/specified tools directly.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Remove Caisson-managed cache redirects (preserves non-Caisson user settings).
+    Reset {
+        /// Specific tool IDs to reset.
+        tools: Vec<String>,
+
+        /// Reset all supported cache tools managed by Caisson.
+        #[arg(long)]
+        all: bool,
+
+        /// Preview planned resets without modifying files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Print shell environment exports for enabled Caisson caches (guarded by mount check).
+    Env {
+        /// Target shell (`zsh`, `bash`, or `fish`).
+        #[arg(value_enum)]
+        shell: ShellKind,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -453,7 +539,25 @@ pub enum VolCommands {
     },
 
     /// List Caisson-managed APFS volumes with usage and shield health.
-    Ls,
+    Ls {
+        /// Compute per-bucket disk usage (`worktrees/`, `t3-worktrees/`, `caches/`, `cache/`, `.trash/`).
+        #[arg(long)]
+        breakdown: bool,
+    },
+
+    /// Adopt an existing mounted Caisson APFS volume (verified via `.caisson-volume.json`) into this Mac's registry.
+    Adopt {
+        /// Absolute mount point of the existing Caisson volume (e.g. `/Volumes/caisson`).
+        mount_point: PathBuf,
+
+        /// Optional volume name override if a different volume with the same name is already registered.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Verify marker and APFS identity without modifying the registry.
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Idempotently re-apply daemon shields (`mdutil`, `fseventsd`, `tmutil`, `noatime`) to a volume.
     Shield {

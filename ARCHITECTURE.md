@@ -147,7 +147,7 @@ Because Caisson invokes destructive disk operations (`diskutil apfs deleteVolume
 2. **Explicit confirmation:** `destroy` requires interactive confirmation or `--yes`.
 3. **Dry-run everywhere:** `--dry-run` prints every privileged command without executing it.
 4. **No spaces in volume names:** Rejected by default (`[a-z0-9][a-z0-9._-]*`) to prevent silent failures in Chromium/GN/Make/Autotools toolchains.
-5. **Strict privilege boundary:** Only `init`, `vol create/shield/destroy`, and `daemon install/uninstall` require `sudo`. No persistent root IPC socket in v0.1.
+5. **Strict privilege boundary:** Only `init`, `vol create/adopt/shield/destroy`, `daemon install/uninstall`, and `mount-all` require `sudo` (`vol adopt` enforces the same `.caisson-volume.json` `O_NOFOLLOW`, live mount-root UUID match, and non-system APFS role checks as `destroy`). No persistent root IPC socket.
 
 ---
 

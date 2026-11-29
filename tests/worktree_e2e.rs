@@ -1169,3 +1169,228 @@ fn v017_copy_files_missing_env_fallback_install_and_setup_non_tty() {
     assert!(err_txt.contains("interactive terminal"));
     assert!(err_txt.contains("sudo caisson init"));
 }
+
+#[test]
+fn v020_wt_seed_auto_seed_on_rm_and_cache_lifecycle() {
+    let sandbox = tempdir().unwrap();
+    let repo_dir = sandbox.path().join("seed-node-app");
+    let caisson_root = sandbox.path().join("caisson-root");
+    let config_path = sandbox.path().join("config.toml");
+    let fake_home = sandbox.path().join("home");
+    fs::create_dir_all(&caisson_root).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::write(
+        &config_path,
+        "[quotas]\nmin_host_free = \"0G\"\nsoft_disk_limit = \"100G\"\n",
+    )
+    .unwrap();
+
+    init_sample_repo(&repo_dir);
+    fs::write(repo_dir.join("package.json"), r#"{"name":"seed-demo"}"#).unwrap();
+    fs::write(
+        repo_dir.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nseed-v1\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "package.json", "pnpm-lock.yaml"]);
+    run_git(
+        &repo_dir,
+        &["commit", "-m", "add package.json and lockfile"],
+    );
+
+    // 1. Add first worktree, populate node_modules (untracked -> clean git status when gitignored),
+    //    verify dirty-worktree guard without `--force`, then explicitly seed (`wt seed`) + atomic
+    //    `RENAME_SWAP` refresh.
+    let add1 = run_caisson(
+        &repo_dir,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/first", "--json"],
+    );
+    assert!(
+        add1.status.success(),
+        "wt add 1 failed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
+    let add1_json: Value = serde_json::from_slice(&add1.stdout).unwrap();
+    let wt1_path = PathBuf::from(add1_json["path"].as_str().unwrap());
+    fs::create_dir_all(wt1_path.join("node_modules/left-pad")).unwrap();
+    fs::write(
+        wt1_path.join("node_modules/left-pad/index.js"),
+        "module.exports = 'v1';\n",
+    )
+    .unwrap();
+
+    // Modify a tracked file so the worktree is genuinely dirty -> `wt seed` refuses without `--force`.
+    fs::write(wt1_path.join("package.json"), r#"{"name":"dirty-edit"}"#).unwrap();
+    let seed_dirty = run_caisson(
+        &wt1_path,
+        &caisson_root,
+        &config_path,
+        &["wt", "seed", "--json"],
+    );
+    assert!(!seed_dirty.status.success());
+
+    // Restore clean tracked state -> `wt seed` succeeds without `--force`.
+    run_git(&wt1_path, &["checkout", "--", "package.json"]);
+
+    // Dry-run plans seeding without touching `<caisson_root>/cache`.
+    let seed_dry = run_caisson(
+        &wt1_path,
+        &caisson_root,
+        &config_path,
+        &["wt", "seed", "--dry-run", "--json"],
+    );
+    assert!(seed_dry.status.success());
+    let seed_dry_json: Value = serde_json::from_slice(&seed_dry.stdout).unwrap();
+    assert_eq!(seed_dry_json["dry_run"], true);
+    assert_eq!(seed_dry_json["seeded_entries"][0], "node_modules");
+    assert_eq!(seed_dry_json["seeded_lockfiles"][0], "pnpm-lock.yaml");
+
+    // Real seed + second seed (exercises APFS `renamex_np(RENAME_SWAP)` replacement).
+    let seed1 = run_caisson(
+        &wt1_path,
+        &caisson_root,
+        &config_path,
+        &["wt", "seed", "--json"],
+    );
+    assert!(
+        seed1.status.success(),
+        "wt seed 1 failed: {}",
+        String::from_utf8_lossy(&seed1.stderr)
+    );
+    fs::write(
+        wt1_path.join("node_modules/left-pad/index.js"),
+        "module.exports = 'v2-swapped';\n",
+    )
+    .unwrap();
+    let seed2 = run_caisson(
+        &wt1_path,
+        &caisson_root,
+        &config_path,
+        &["wt", "seed", "--json"],
+    );
+    assert!(
+        seed2.status.success(),
+        "wt seed 2 (swap) failed: {}",
+        String::from_utf8_lossy(&seed2.stderr)
+    );
+
+    // 2. Remove the ONLY worktree (`wt rm` does NOT auto-seed untrusted artifacts).
+    let rm1 = run_caisson(
+        &repo_dir,
+        &caisson_root,
+        &config_path,
+        &["wt", "rm", "feat-first", "--sync", "--force", "--json"],
+    );
+    assert!(
+        rm1.status.success(),
+        "wt rm failed: {}",
+        String::from_utf8_lossy(&rm1.stderr)
+    );
+    assert!(!wt1_path.exists());
+
+    // 3. Create a brand-new worktree (zero sibling worktrees remain) -> hydrate clones from warm seed!
+    let add2 = run_caisson(
+        &repo_dir,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/second", "--json"],
+    );
+    assert!(
+        add2.status.success(),
+        "wt add 2 failed: {}",
+        String::from_utf8_lossy(&add2.stderr)
+    );
+    let add2_json: Value = serde_json::from_slice(&add2.stdout).unwrap();
+    let wt2_path = PathBuf::from(add2_json["path"].as_str().unwrap());
+    let hyd2 = run_caisson(
+        &wt2_path,
+        &caisson_root,
+        &config_path,
+        &["wt", "hydrate", "--json"],
+    );
+    assert!(hyd2.status.success());
+    let hyd2_json: Value = serde_json::from_slice(&hyd2.stdout).unwrap();
+    assert_eq!(hyd2_json["cow_clones"][0]["status"], "cloned");
+    assert_eq!(hyd2_json["cow_clones"][0]["lockfile_match"], true);
+    assert_eq!(
+        fs::read_to_string(wt2_path.join("node_modules/left-pad/index.js")).unwrap(),
+        "module.exports = 'v2-swapped';\n"
+    );
+
+    // 4. End-to-end `caisson cache setup / status / env / shell-init / reset` in isolated HOME.
+    let cache_setup = Command::new(caisson_bin())
+        .args(["cache", "setup", "pnpm", "uv", "sccache", "--json"])
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CAISSON_ROOT", &caisson_root)
+        .env("CAISSON_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        cache_setup.status.success(),
+        "cache setup failed: {}",
+        String::from_utf8_lossy(&cache_setup.stderr)
+    );
+    let cs_json: Value = serde_json::from_slice(&cache_setup.stdout).unwrap();
+    assert_eq!(cs_json["entries"].as_array().unwrap().len(), 3);
+    let pnpm_rc = fake_home.join("Library/Preferences/pnpm/rc");
+    assert!(pnpm_rc.is_file());
+    assert!(fake_home.join(".config/uv/uv.toml").is_file());
+
+    let cache_status = Command::new(caisson_bin())
+        .args(["cache", "status", "--fast", "--json"])
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CAISSON_ROOT", &caisson_root)
+        .env("CAISSON_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(cache_status.status.success());
+    let cst_json: Value = serde_json::from_slice(&cache_status.stdout).unwrap();
+    let pnpm_entry = cst_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "pnpm")
+        .unwrap();
+    assert_eq!(pnpm_entry["configured"], true);
+    assert_eq!(pnpm_entry["active_on_caisson"], true);
+
+    let cache_env = Command::new(caisson_bin())
+        .args(["cache", "env", "zsh"])
+        .env("HOME", &fake_home)
+        .env("CAISSON_ROOT", &caisson_root)
+        .env("CAISSON_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(cache_env.status.success());
+    let env_txt = String::from_utf8_lossy(&cache_env.stdout);
+    assert!(env_txt.contains("export SCCACHE_DIR="));
+    assert!(env_txt.contains("export PNPM_STORE_DIR="));
+
+    let shell_init = Command::new(caisson_bin())
+        .args(["shell-init", "zsh"])
+        .env("HOME", &fake_home)
+        .env("CAISSON_ROOT", &caisson_root)
+        .env("CAISSON_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(shell_init.status.success());
+    let shell_txt = String::from_utf8_lossy(&shell_init.stdout);
+    assert!(shell_txt.contains("export SCCACHE_DIR="));
+    assert!(shell_txt.contains("export PNPM_STORE_DIR="));
+
+    let cache_reset = Command::new(caisson_bin())
+        .args(["cache", "reset", "--all", "--json"])
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CAISSON_ROOT", &caisson_root)
+        .env("CAISSON_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(cache_reset.status.success());
+    let pnpm_rc_after = fs::read_to_string(&pnpm_rc).unwrap();
+    assert!(!pnpm_rc_after.contains("store-dir="));
+}

@@ -39,6 +39,7 @@ pub struct SetupOptions {
     pub no_shell: bool,
     pub no_agents: bool,
     pub no_t3: bool,
+    pub no_caches: bool,
     pub no_probe: bool,
 }
 
@@ -51,6 +52,8 @@ pub struct SetupReport {
     pub daemon_installed: bool,
     pub shell_configured: Option<String>,
     pub agents_installed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches_configured: Vec<String>,
     pub t3_configured: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub syspolicyd_probe: Option<SyspolicydProbe>,
@@ -1018,6 +1021,126 @@ pub fn run_setup(
             }
         }
     }
+    let mut caches_configured: Vec<String> = Vec::new();
+    if !opts.no_caches {
+        let cache_root = Path::new(&volume_mount).join("caches");
+        let cache_status =
+            crate::cache::inspect_caches(&home, &cfg, Some(&cache_root), false, true);
+        let pending_tools: Vec<_> = cache_status
+            .tools
+            .iter()
+            .filter(|t| t.detected && !t.configured && !t.has_custom_override)
+            .collect();
+        let active_tools: Vec<String> = cache_status
+            .tools
+            .iter()
+            .filter(|t| t.active_on_caisson)
+            .map(|t| t.id.clone())
+            .collect();
+        let configured_inactive: Vec<String> = cache_status
+            .tools
+            .iter()
+            .filter(|t| t.configured && !t.active_on_caisson)
+            .map(|t| t.id.clone())
+            .collect();
+        if !active_tools.is_empty() {
+            print_rail_line(
+                &format!(
+                    "{} Shielded package caches already active ({})",
+                    pal.ok("✓"),
+                    active_tools.join(", ")
+                ),
+                &pal,
+            );
+            caches_configured.extend(active_tools);
+        }
+        if !configured_inactive.is_empty() {
+            print_rail_line(
+                &format!(
+                    "{} Package caches configured but volume not yet mounted ({})",
+                    pal.warn("!"),
+                    configured_inactive.join(", ")
+                ),
+                &pal,
+            );
+        }
+        if !pending_tools.is_empty() {
+            let mut toggle_opts: Vec<ToggleOption> = pending_tools
+                .iter()
+                .map(|t| ToggleOption {
+                    label: format!("{} ({})", t.id, t.display_name),
+                    detail: Some(t.note.clone()),
+                    checked: true,
+                })
+                .collect();
+            match multi_select(
+                &format!(
+                    "Redirect detected package/build caches to `{}` (optional; Esc to skip)?",
+                    cache_root.display()
+                ),
+                &mut toggle_opts,
+                &pal,
+            ) {
+                Ok(()) => {
+                    let selected_ids: Vec<String> = toggle_opts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, opt)| opt.checked)
+                        .map(|(i, _)| pending_tools[i].id.clone())
+                        .collect();
+                    if !selected_ids.is_empty() {
+                        if opts.dry_run {
+                            planned_commands.push(format!(
+                                "caisson cache setup {} --root {}",
+                                selected_ids.join(" "),
+                                cache_root.display()
+                            ));
+                            caches_configured.extend(selected_ids);
+                        } else {
+                            let prev_cfg = cfg.clone();
+                            let res = crate::cache::setup_caches(
+                                &home,
+                                &mut cfg,
+                                Some(&cache_root),
+                                &selected_ids,
+                                false,
+                                false,
+                                false,
+                                true,
+                            );
+                            if cfg != prev_cfg {
+                                cfg.save_to(config_path)?;
+                            }
+                            match res {
+                                Ok(rep) => {
+                                    caches_configured.extend(
+                                        rep.entries
+                                            .into_iter()
+                                            .filter(|e| e.status == "configured")
+                                            .map(|e| e.id),
+                                    );
+                                }
+                                Err(e) => {
+                                    print_rail_line(
+                                        &format!("{} Cache setup warning: {e}", pal.warn("!")),
+                                        &pal,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(CaissonError::Message(ref msg)) if msg.contains("cancelled by user") => {
+                    print_rail_line(
+                        &pal.dim("Skipped optional package cache redirection."),
+                        &pal,
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     print_step_done(
         &format!(
             "Shell: {} · Agents: {}",
@@ -1245,6 +1368,17 @@ pub fn run_setup(
             agents_installed.join(", ")
         }
     );
+    if !caches_configured.is_empty() {
+        let cache_badge = if opts.dry_run {
+            pal.accent("● PLANNED ")
+        } else {
+            pal.ok("● SHIELDED")
+        };
+        println!(
+            "  │  Shared Caches{cache_badge} {}",
+            caches_configured.join(", ")
+        );
+    }
     if let Some(ref t3) = t3_configured {
         let t3_badge = if opts.dry_run && t3.contains("dry-run") {
             pal.accent("● PLANNED ")
@@ -1281,6 +1415,7 @@ pub fn run_setup(
         daemon_installed,
         shell_configured,
         agents_installed,
+        caches_configured,
         t3_configured,
         syspolicyd_probe,
         planned_commands,

@@ -6,13 +6,17 @@ use caisson::agents::{
 use caisson::apfs::clonefile::clone_path;
 use caisson::apfs::shield::ShieldStepResult;
 use caisson::apfs::volume::{
-    build_status_report, create_volume, destroy_volume, discover_unregistered_caisson_volumes,
-    list_registered_volumes, sanitize_display_label, shield_volume, CreateVolumeOptions, QuotaSpec,
+    adopt_volume, build_status_report_with_options, create_volume, destroy_volume,
+    discover_unregistered_caisson_volumes, list_registered_volumes_with_options,
+    sanitize_display_label, shield_volume, CreateVolumeOptions, QuotaSpec, VolumeBreakdown,
 };
 use caisson::bench::{format_bench_human, run_bench, BenchOptions};
+use caisson::cache::{
+    inspect_caches, render_cache_env, reset_caches, setup_caches, shell_single_quote,
+};
 use caisson::cli::{
-    AgentCommands, Cli, Commands, ConfigCommands, DaemonCommands, ShellKind, T3Commands,
-    VolCommands, WtCommands,
+    AgentCommands, CacheCommands, Cli, Commands, ConfigCommands, DaemonCommands, ShellKind,
+    T3Commands, VolCommands, WtCommands,
 };
 use caisson::config::CaissonConfig;
 use caisson::daemon::launchd::{
@@ -23,11 +27,12 @@ use caisson::error::{CaissonError, Result};
 use caisson::registry::{VolumeRegistry, VolumeTier};
 use caisson::setup::{run_setup, SetupOptions};
 use caisson::t3::{format_t3_next_steps, is_t3_installed, run_t3_setup, T3SetupOptions};
+use caisson::tui::{is_interactive_tty, multi_select, Palette, ToggleOption};
 use caisson::units::format_bytes;
 use caisson::watch::{run_watch, WatchOptions};
 use caisson::worktree::manager::{
-    run_gc, wt_add, wt_hydrate, wt_ls, wt_path, wt_prune, wt_rm, WtAddOptions, WtHydrateOptions,
-    WtPruneOptions,
+    run_gc, wt_add, wt_hydrate, wt_ls, wt_path, wt_prune, wt_rm, wt_seed, WtAddOptions,
+    WtHydrateOptions, WtPruneOptions, WtSeedOptions,
 };
 use clap::{CommandFactory, Parser};
 use clap_complete::{generate, Shell};
@@ -55,6 +60,34 @@ fn print_shield_steps(steps: &[ShieldStepResult], indent: &str) {
                 println!("{indent}    {detail}");
             }
         }
+    }
+}
+
+fn print_volume_breakdown(breakdown: &VolumeBreakdown, indent: &str, show_sizes: bool) {
+    if breakdown.buckets.is_empty() {
+        return;
+    }
+    if show_sizes {
+        for b in &breakdown.buckets {
+            let sz = b
+                .bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "unknown".to_string());
+            println!(
+                "{indent}{:<15} {:>10}  ({} item(s))",
+                b.name, sz, b.item_count
+            );
+        }
+        println!(
+            "{indent}(per-bucket sizes are non-additive `du -skx` estimates; APFS CoW clones share blocks)"
+        );
+    } else {
+        let parts: Vec<String> = breakdown
+            .buckets
+            .iter()
+            .map(|b| format!("{}={}", b.name, b.item_count))
+            .collect();
+        println!("{indent}buckets: {}", parts.join(", "));
     }
 }
 
@@ -119,6 +152,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             no_shell,
             no_agents,
             no_t3,
+            no_caches,
             no_probe,
         } => {
             let report = run_setup(
@@ -130,6 +164,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     no_shell,
                     no_agents,
                     no_t3,
+                    no_caches,
                     no_probe,
                 },
             )?;
@@ -276,8 +311,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             }
 
-            VolCommands::Ls => {
-                let volumes = list_registered_volumes(&registry_path)?;
+            VolCommands::Ls { breakdown } => {
+                let volumes = list_registered_volumes_with_options(&registry_path, breakdown)?;
                 if json {
                     print_json(&volumes)?;
                 } else if volumes.is_empty() {
@@ -296,12 +331,19 @@ fn dispatch(cli: Cli) -> Result<()> {
                             unregistered.len()
                         );
                         for (path, marker) in &unregistered {
+                            let raw_path = path.display().to_string();
+                            let clean_path = sanitize_display_label(&raw_path);
                             println!(
                                 "  - '{}' ({}) -> {}",
                                 sanitize_display_label(&marker.name),
                                 sanitize_display_label(&marker.uuid),
-                                sanitize_display_label(&path.display().to_string())
+                                clean_path
                             );
+                            if !raw_path.chars().any(|c| c.is_control()) && path.to_str().is_some()
+                            {
+                                let quoted_path = shell_single_quote(&raw_path);
+                                println!("      adopt: sudo caisson vol adopt {quoted_path}");
+                            }
                         }
                         if custom_reg.is_some() {
                             println!(
@@ -341,6 +383,45 @@ fn dispatch(cli: Cli) -> Result<()> {
                             shields,
                             v.mount_point
                         );
+                        if breakdown {
+                            if let Some(ref bd) = v.breakdown {
+                                print_volume_breakdown(bd, "    ", true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VolCommands::Adopt {
+                mount_point,
+                name,
+                dry_run,
+            } => {
+                let report = adopt_volume(&mount_point, name.as_deref(), &registry_path, dry_run)?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                    if report.already_registered {
+                        println!(
+                            "{prefix}Volume '{}' ({}) at {} is already registered.",
+                            report.name, report.uuid, report.mount_point
+                        );
+                    } else {
+                        println!(
+                            "{prefix}Adopted volume '{}' ({}) at {} (container {}, external={})",
+                            report.name,
+                            report.uuid,
+                            report.mount_point,
+                            report.container,
+                            report.is_external
+                        );
+                        if !report.dry_run {
+                            println!(
+                                "  next: run `sudo caisson vol shield {}` and `sudo caisson daemon install` if shields/daemon are not active on this Mac.",
+                                report.name
+                            );
+                        }
                     }
                 }
             }
@@ -382,10 +463,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
         },
 
-        Commands::Status => {
+        Commands::Status { breakdown } => {
             auto_sync_installed_skills(&config_path, json);
             let config = CaissonConfig::load_from(&config_path)?;
-            let status = build_status_report(&registry_path, &config)?;
+            let status = build_status_report_with_options(&registry_path, &config, breakdown)?;
             if json {
                 print_json(&status)?;
             } else {
@@ -437,6 +518,13 @@ fn dispatch(cli: Cli) -> Result<()> {
                     status.config.quotas.soft_disk_limit,
                     status.config.quotas.min_host_free
                 );
+                if !status.config.caches.enabled.is_empty() {
+                    println!(
+                        "Caches:      {} (root: {})",
+                        status.config.caches.enabled.join(", "),
+                        caisson::cache::resolve_cache_root(&status.config, None).display()
+                    );
+                }
                 println!("Volumes:     {} registered", status.volumes.len());
                 for v in &status.volumes {
                     println!(
@@ -450,8 +538,210 @@ fn dispatch(cli: Cli) -> Result<()> {
                             "degraded"
                         }
                     );
+                    if let Some(ref bd) = v.breakdown {
+                        print_volume_breakdown(bd, "      ", breakdown);
+                    }
                 }
                 maybe_notify_new_agents(&config, json);
+            }
+        }
+
+        Commands::Cache { action } => {
+            let home = resolve_user_home();
+            let mut cfg = CaissonConfig::load_from(&config_path)?;
+            match action {
+                CacheCommands::Status { fast } => {
+                    let report = inspect_caches(&home, &cfg, None, !fast, true);
+                    if json {
+                        print_json(&report)?;
+                    } else {
+                        println!(
+                            "Cache root: {} ({})",
+                            report.cache_root,
+                            if report.cache_root_mounted {
+                                "mounted"
+                            } else {
+                                "not mounted"
+                            }
+                        );
+                        println!(
+                            "{:<10} {:<10} {:<12} {:<14} {:<12} LEGACY ON /",
+                            "TOOL", "DETECTED", "STATE", "MECHANISM", "CAISSON"
+                        );
+                        for t in &report.tools {
+                            let state = if t.active_on_caisson {
+                                "shielded"
+                            } else if t.configured {
+                                "configured"
+                            } else if t.detected {
+                                "unshielded"
+                            } else {
+                                "not-found"
+                            };
+                            let mech = match t.mechanism {
+                                caisson::cache::CacheMechanism::NativeConfig => "native-cfg",
+                                caisson::cache::CacheMechanism::ShellEnv => "shell-env",
+                            };
+                            let caisson_sz = t
+                                .caisson_bytes
+                                .map(format_bytes)
+                                .unwrap_or_else(|| "-".to_string());
+                            let legacy_col = if t.legacy_paths_on_root.is_empty() {
+                                "-".to_string()
+                            } else if let Some(lb) = t.legacy_bytes {
+                                format!(
+                                    "{} ({})",
+                                    format_bytes(lb),
+                                    t.legacy_paths_on_root.join(", ")
+                                )
+                            } else {
+                                t.legacy_paths_on_root.join(", ")
+                            };
+                            println!(
+                                "{:<10} {:<10} {:<12} {:<14} {:<12} {}",
+                                t.id, t.detected, state, mech, caisson_sz, legacy_col
+                            );
+                        }
+                    }
+                }
+
+                CacheCommands::Setup {
+                    tools,
+                    all,
+                    root,
+                    force,
+                    dry_run,
+                    yes,
+                } => {
+                    let prompted_interactive =
+                        tools.is_empty() && !all && !yes && !json && is_interactive_tty();
+                    let selected_tools = if prompted_interactive {
+                        let status = inspect_caches(&home, &cfg, root.as_deref(), false, true);
+                        let candidates: Vec<_> = status
+                            .tools
+                            .iter()
+                            .filter(|t| t.detected || !t.legacy_paths_on_root.is_empty())
+                            .collect();
+                        if candidates.is_empty() {
+                            Vec::new()
+                        } else {
+                            let pal = Palette::auto();
+                            let mut toggles: Vec<ToggleOption> = candidates
+                                .iter()
+                                .map(|t| ToggleOption {
+                                    label: format!("{} ({})", t.id, t.display_name),
+                                    detail: Some(if t.has_custom_override {
+                                        format!(
+                                            "custom path set (`{}`); pass `--force` to overwrite",
+                                            t.current_configured_value.as_deref().unwrap_or("")
+                                        )
+                                    } else {
+                                        t.note.clone()
+                                    }),
+                                    checked: !t.has_custom_override,
+                                })
+                                .collect();
+                            multi_select(
+                                &format!(
+                                    "Select package/build caches to redirect into `{}`:",
+                                    status.cache_root
+                                ),
+                                &mut toggles,
+                                &pal,
+                            )?;
+                            toggles
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, opt)| opt.checked)
+                                .map(|(i, _)| candidates[i].id.clone())
+                                .collect()
+                        }
+                    } else {
+                        tools
+                    };
+
+                    let use_all_detected =
+                        all || (!prompted_interactive && selected_tools.is_empty());
+                    let prev_cfg = cfg.clone();
+                    let setup_res = setup_caches(
+                        &home,
+                        &mut cfg,
+                        root.as_deref(),
+                        &selected_tools,
+                        use_all_detected,
+                        force,
+                        dry_run,
+                        true,
+                    );
+                    if !dry_run && cfg != prev_cfg {
+                        cfg.save_to(&config_path)?;
+                    }
+                    let report = setup_res?;
+                    if json {
+                        print_json(&report)?;
+                    } else if report.entries.is_empty() {
+                        println!(
+                            "No supported cache tools selected or detected (pass explicit tool IDs: pnpm, uv, npm, sccache, go)."
+                        );
+                    } else {
+                        let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                        println!("{prefix}Cache root: {}", report.cache_root);
+                        for e in &report.entries {
+                            if let Some(ref cf) = e.config_file {
+                                println!(
+                                    "  - [{}] {} -> {} (config: {})",
+                                    e.status, e.id, e.target_path, cf
+                                );
+                            } else {
+                                println!(
+                                    "  - [{}] {} -> {} (via shell-init)",
+                                    e.status, e.id, e.target_path
+                                );
+                            }
+                            if e.status == "skipped" {
+                                if let Some(ref d) = e.detail {
+                                    println!("      {d}");
+                                }
+                            }
+                        }
+                        if report.needs_shell_init_refresh {
+                            println!(
+                                "note: env-based caches (`sccache`/`go`) activate in new shells via `eval \"$(caisson shell-init zsh)\"` (or `caisson cache env zsh`)."
+                            );
+                        }
+                    }
+                }
+
+                CacheCommands::Reset {
+                    tools,
+                    all,
+                    dry_run,
+                } => {
+                    let prev_cfg = cfg.clone();
+                    let reset_res = reset_caches(&home, &mut cfg, None, &tools, all, dry_run);
+                    if !dry_run && cfg != prev_cfg {
+                        cfg.save_to(&config_path)?;
+                    }
+                    let report = reset_res?;
+                    if json {
+                        print_json(&report)?;
+                    } else if report.entries.is_empty() {
+                        println!("No Caisson-managed caches configured.");
+                    } else {
+                        let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                        for e in &report.entries {
+                            println!("  - [{}] {} ({})", e.status, e.id, e.target_path);
+                        }
+                        if report.needs_shell_init_refresh {
+                            println!("{prefix}Restart your shell to clear exported env vars.");
+                        }
+                    }
+                }
+
+                CacheCommands::Env { shell } => {
+                    let snippet = render_cache_env(&cfg, shell);
+                    print!("{snippet}");
+                }
             }
         }
 
@@ -667,7 +957,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             let should_sync = match &action {
                 WtCommands::Add { .. } | WtCommands::Rm { .. } => true,
                 WtCommands::Prune { apply, .. } => *apply,
-                WtCommands::Hydrate { dry_run, .. } => !*dry_run,
+                WtCommands::Hydrate { dry_run, .. } | WtCommands::Seed { dry_run, .. } => !*dry_run,
                 WtCommands::Ls { .. } | WtCommands::Path { .. } => false,
             };
             if should_sync {
@@ -960,10 +1250,54 @@ fn dispatch(cli: Cli) -> Result<()> {
                                 }
                             }
                         }
+                        if report.warm_seed_updated {
+                            println!(
+                                "warm-seeded same-volume cache for '{}' (future worktrees stay fast even after pruning)",
+                                report.repo_id
+                            );
+                        }
                         if !report.missing_env_files.is_empty() {
                             println!(
                                 "note: main repo has env file(s) not present in this worktree: {} (opt in via `.caisson.toml` `copy_files`)",
                                 report.missing_env_files.join(", ")
+                            );
+                        }
+                    }
+                }
+
+                WtCommands::Seed {
+                    path,
+                    force,
+                    dry_run,
+                } => {
+                    let report = wt_seed(
+                        &cfg,
+                        &WtSeedOptions {
+                            path,
+                            force,
+                            dry_run,
+                        },
+                    )?;
+                    if json {
+                        print_json(&report)?;
+                    } else {
+                        let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                        if report.seeded_entries.is_empty() {
+                            println!(
+                                "{prefix}No present `cow_copy` / `node_modules` directories to seed from {}.",
+                                report.source_worktree
+                            );
+                        } else {
+                            println!(
+                                "{prefix}Warm-seeded {} -> {} (entries: {}{})",
+                                report.source_worktree,
+                                report.seed_path,
+                                report.seeded_entries.join(", "),
+                                if report.seeded_lockfiles.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("; lockfiles: {}", report.seeded_lockfiles.join(", "))
+                                }
                             );
                         }
                     }
@@ -998,7 +1332,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
 
         Commands::ShellInit { shell, alias } => {
-            print!("{}", render_shell_init(shell, alias.as_deref()));
+            let cfg = CaissonConfig::load_from(&config_path).unwrap_or_default();
+            print!("{}", render_shell_init(shell, alias.as_deref(), &cfg));
         }
 
         Commands::Agent { action } => {
@@ -1235,7 +1570,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn render_shell_init(shell: ShellKind, alias: Option<&str>) -> String {
+fn render_shell_init(shell: ShellKind, alias: Option<&str>, cfg: &CaissonConfig) -> String {
     let mut script = match shell {
         ShellKind::Zsh | ShellKind::Bash => String::from(
             r#"# Caisson shell integration: enables `caisson wt cd <target>`
@@ -1282,5 +1617,6 @@ end
             }
         }
     }
+    script.push_str(&render_cache_env(cfg, shell));
     script
 }

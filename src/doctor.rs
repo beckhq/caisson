@@ -400,6 +400,10 @@ pub fn run_doctor(registry_path: &Path, config: &CaissonConfig) -> Result<Doctor
         warnings.push(t3_warning);
     }
 
+    if let Some(cache_warning) = check_unshielded_package_caches(&caisson_volumes, config) {
+        warnings.push(cache_warning);
+    }
+
     if let Some(ref daemon_ver) = daemon_binary_version {
         let cli_ver = env!("CARGO_PKG_VERSION");
         if daemon_ver != cli_ver {
@@ -647,6 +651,35 @@ pub fn detect_unshielded_t3_worktrees(
             "Open T3 Code -> Settings -> Worktrees -> Worktree location and set it to `{}` (or run `caisson t3 setup`), then in Project Settings -> Scripts add `caisson wt hydrate` with \"Run when creating a worktree\" enabled.",
             suggested.display()
         ),
+    })
+}
+
+fn check_unshielded_package_caches(
+    caisson_volumes: &[VolumeShieldAudit],
+    config: &CaissonConfig,
+) -> Option<DoctorWarning> {
+    if !caisson_volumes.iter().any(|v| v.shields.all_healthy) {
+        return None;
+    }
+    let home = resolve_user_home();
+    let report = crate::cache::inspect_caches(&home, config, None, false, true);
+    let unshielded: Vec<String> = report
+        .tools
+        .iter()
+        .filter(|t| t.detected && !t.active_on_caisson && !t.legacy_paths_on_root.is_empty())
+        .map(|t| t.id.clone())
+        .collect();
+    if unshielded.is_empty() {
+        return None;
+    }
+    Some(DoctorWarning {
+        code: "UNSHIELDED_PACKAGE_CACHES".to_string(),
+        severity: "info".to_string(),
+        message: format!(
+            "Detected package/build cache(s) on unshielded startup volume ({})",
+            unshielded.join(", ")
+        ),
+        remediation: "Run `caisson cache setup` to redirect concurrency-safe caches onto your Caisson volume (zero sudo; works with terminals and GUI/agent apps).".to_string(),
     })
 }
 

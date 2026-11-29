@@ -18,6 +18,23 @@ pub struct CaissonConfig {
     pub quotas: QuotaConfig,
     pub prune: PruneConfig,
     pub agents: AgentsConfig,
+    pub caches: CachesConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CachesConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Exact per-tool cache paths managed by Caisson (`tool_id -> target_path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, String>,
+    /// Exact native config file path edited by Caisson per tool (`tool_id -> config_path`),
+    /// so `reset` always removes from the same file even if XDG/NPM env vars change later.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

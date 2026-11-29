@@ -212,6 +212,16 @@ caisson wt add fix/parser --from origin/main --name parser-v2 --json
 # Hydrate an existing worktree created by T3 Code, an IDE, or `git worktree add`
 caisson wt hydrate --json
 
+# Snapshot a clean hydrated worktree's deps + lockfiles into the warm CoW cache
+caisson wt seed
+
+# Redirect safe package & build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) onto Caisson (zero sudo)
+caisson cache status
+caisson cache setup
+
+# Inspect volume bucket disk breakdown (`worktrees/`, `t3-worktrees/`, `caches/`, `cache/`, `.trash/`)
+caisson status --breakdown
+
 # List worktrees with last-activity idle time, dirty/unpushed status, and size
 caisson wt ls
 caisson wt ls --all
@@ -228,7 +238,22 @@ caisson wt prune --inactive 7d --apply
 
 # Drain .trash/ and reconcile orphaned git worktree metadata
 caisson gc
+
+# Adopt an existing Caisson external SSD on another Mac
+sudo caisson vol adopt /Volumes/caisson-ssd
 ```
+
+### 4. Progressive Adoption: Swim, Snorkel, Dive
+
+Everyone keeps their repos in a different place (`~/workspace`, `~/code`, `~/src`, `~/Projects`). Caisson works at whatever depth fits your workflow:
+
+| Depth | Setup | What moves onto `/Volumes/caisson` | Why it helps |
+| :--- | :--- | :--- | :--- |
+| **Swim** *(2 min)* | `caisson setup` | Worktrees (`worktrees/`, `t3-worktrees/`) + auto-seeded warm cache | Zero repo moves; instant CoW worktrees & `<1 ms` teardown |
+| **Snorkel** *(30 sec)* | `caisson cache setup` | Safe package/build stores (`pnpm`, `uv`, `npm`, `sccache`, `go`) | Native configs work in terminals + GUI/IDE agents; cold installs CoW straight from store |
+| **Dive** *(optional)* | `ditto` + symlink + `git worktree repair` | Selected heavy repos (Chromium, big Rust/C++ monorepos) | Shields main checkout builds too; enables same-volume CoW directly from main |
+
+Read [`docs/BEST_PRACTICES.md`](./docs/BEST_PRACTICES.md) for the full **Swim, Snorkel, Dive** playbook, macOS privacy toggles (`Developer Tools` & `Full Disk Access`), and multi-Mac external SSD adoption.
 
 ---
 

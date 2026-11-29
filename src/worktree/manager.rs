@@ -166,9 +166,29 @@ pub struct WtHydrateReport {
     pub missing_env_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_install: Option<FallbackInstallOutcome>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm_seed_updated: bool,
     pub post_create_ran: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_create_command: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WtSeedOptions {
+    pub path: Option<PathBuf>,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WtSeedReport {
+    pub repo_id: String,
+    pub source_worktree: String,
+    pub seed_path: String,
+    pub dry_run: bool,
+    pub seeded_entries: Vec<String>,
+    pub seeded_lockfiles: Vec<String>,
+    pub skipped_entries: Vec<String>,
 }
 
 fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<()> {
@@ -623,7 +643,52 @@ fn cow_clone_entry(
     )
 }
 
-/// Known lockfiles associated with standard dependency directories.
+/// Per-seed advisory `flock(2)` guard so hydration (shared `LOCK_SH`) never observes a
+/// lockfile-match from an old seed while cloning dependency directories from a concurrently
+/// swapped new seed (`LOCK_EX`).
+struct SeedLock {
+    _file: fs::File,
+}
+
+impl SeedLock {
+    fn acquire_for_seed_dir(seed_dir: &Path, exclusive: bool) -> Option<Self> {
+        let parent = seed_dir.parent()?;
+        let name = seed_dir.file_name()?.to_str()?;
+        let lock_path = parent.join(format!(".{name}.seed.lock"));
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&lock_path)
+            .ok()?;
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                return Some(Self { _file: file });
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        }
+    }
+}
+
+fn is_warm_seed_donor(root: &Path) -> bool {
+    root.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n == "cache" || n == ".caisson-cache")
+        .unwrap_or(false)
+}
 fn lockfiles_for_entry(entry: &str) -> &'static [&'static str] {
     let trimmed = entry.trim_matches('/');
     match trimmed {
@@ -774,8 +839,10 @@ fn cow_clone_from_candidates(
         };
     }
 
-    // Collect valid same-volume donors in priority order, then prefer an exact lockfile match
-    // when available so agents can skip package-manager installs safely.
+    // Collect valid same-volume donors in priority order, holding a shared seed lock whenever
+    // evaluating/cloning from a warm-cache seed so a concurrent `RENAME_SWAP` cannot produce a
+    // mismatched lockfile + dependency view.
+    let mut seed_locks: Vec<SeedLock> = Vec::new();
     let valid_donors: Vec<(&PathBuf, PathBuf, Option<bool>)> = candidate_roots
         .iter()
         .filter_map(|root| {
@@ -784,6 +851,11 @@ fn cow_clone_from_candidates(
             }
             if !same_volume(root, target_wt).unwrap_or(false) {
                 return None;
+            }
+            if is_warm_seed_donor(root) {
+                if let Some(lock) = SeedLock::acquire_for_seed_dir(root, false) {
+                    seed_locks.push(lock);
+                }
             }
             let candidate = root.join(&rel);
             if fs::symlink_metadata(&candidate).is_err() {
@@ -1026,6 +1098,11 @@ pub fn wt_hydrate(config: &CaissonConfig, opts: &WtHydrateOptions) -> Result<WtH
         None
     };
 
+    // Note: automatic warm-seed publication after `--fallback-install` is intentionally disabled
+    // so only explicit user-invoked `caisson wt seed` promotes verified, clean worktrees into the
+    // shared warm cache.
+    let warm_seed_updated = false;
+
     // Apply opt-in `copy_files` strictly from the trusted main repo `.caisson.toml` via pinned
     // directory descriptors (`openat`/`mkdirat`/`linkat`), preserving restrictive permissions.
     let copied_files = copy_opt_in_files(
@@ -1077,8 +1154,262 @@ pub fn wt_hydrate(config: &CaissonConfig, opts: &WtHydrateOptions) -> Result<WtH
         copied_files,
         missing_env_files,
         fallback_install,
+        warm_seed_updated,
         post_create_ran,
         post_create_command,
+    })
+}
+
+/// Snapshot a hydrated worktree's dependency directories (`cow_copy` from trusted main repo
+/// `.caisson.toml` or auto-detected `node_modules`) and matching lockfiles into the same-volume
+/// Caisson warm cache via APFS `clonefile(2)` and atomic `RENAME_SWAP`.
+pub fn wt_seed(config: &CaissonConfig, opts: &WtSeedOptions) -> Result<WtSeedReport> {
+    let start_dir = match opts.path {
+        Some(ref p) => p.clone(),
+        None => std::env::current_dir()?,
+    };
+    let repo = discover_repo(&start_dir)?;
+    let target_wt = worktree_toplevel(&start_dir)?;
+    let caisson_root = config.resolve_root();
+
+    // Refuse seeding from a dirty worktree unless `--force` is explicitly passed so untrusted or
+    // half-edited dependencies are not accidentally promoted to the shared warm cache.
+    if !opts.force {
+        let state = inspect_worktree_git_state(&target_wt, Some(&repo.main_repo_root));
+        if state.dirty || state.inspection_failed {
+            return Err(CaissonError::Message(format!(
+                "refusing to seed warm cache from dirty or unverified worktree '{}'; commit/clean changes first or pass `--force`",
+                target_wt.display()
+            )));
+        }
+    }
+
+    // Security: read `cow_copy` strictly from trusted `main_repo_root` (never branch `.caisson.toml`).
+    let main_repo_cfg = RepoConfig::load_from_repo(&repo.main_repo_root)?;
+    let cow_entries = if repo.main_repo_root.join(".caisson.toml").is_file() {
+        main_repo_cfg.worktree.cow_copy
+    } else {
+        auto_detect_cow_entries(&target_wt)
+    };
+
+    let seed_parent = resolve_same_volume_seed_parent(&caisson_root, &target_wt)?;
+    let seed_path = seed_parent.join(&repo.repo_id);
+
+    if cow_entries.is_empty() {
+        return Ok(WtSeedReport {
+            repo_id: repo.repo_id,
+            source_worktree: target_wt.display().to_string(),
+            seed_path: seed_path.display().to_string(),
+            dry_run: opts.dry_run,
+            seeded_entries: Vec::new(),
+            seeded_lockfiles: Vec::new(),
+            skipped_entries: Vec::new(),
+        });
+    }
+
+    seed_worktree_into_cache(
+        &caisson_root,
+        &seed_parent,
+        &target_wt,
+        &repo.repo_id,
+        &cow_entries,
+        opts.dry_run,
+    )
+}
+
+fn resolve_same_volume_seed_parent(caisson_root: &Path, target_wt: &Path) -> Result<PathBuf> {
+    let st = statfs_path(target_wt)?;
+    // If `caisson_root` targets `/Volumes/*` (real macOS deployment), reject startup-volume
+    // worktrees BEFORE checking `same_volume` so a stale `/Volumes/caisson` directory on `/`
+    // can never bypass the startup-volume guard.
+    if caisson_root.starts_with("/Volumes")
+        && crate::cache::is_startup_volume_mount(&st.mount_point)
+    {
+        return Err(CaissonError::Message(format!(
+            "worktree '{}' is on the startup volume `{}`; cross-volume clonefile(2) into '{}' is unsupported (EXDEV). Run `caisson wt seed` inside a worktree on a Caisson volume.",
+            target_wt.display(),
+            st.mount_point,
+            caisson_root.display()
+        )));
+    }
+    if caisson_root.exists() && same_volume(caisson_root, target_wt).unwrap_or(false) {
+        return Ok(caisson_root.join("cache"));
+    }
+    if crate::cache::is_startup_volume_mount(&st.mount_point) {
+        return Err(CaissonError::Message(format!(
+            "worktree '{}' is on the startup volume `{}`; cross-volume clonefile(2) into '{}' is unsupported (EXDEV). Run `caisson wt seed` inside a worktree on a Caisson volume.",
+            target_wt.display(),
+            st.mount_point,
+            caisson_root.display()
+        )));
+    }
+    let mp = PathBuf::from(&st.mount_point);
+    // Require a verified `.caisson-volume.json` marker before writing `.caisson-cache` to any
+    // non-default mounted volume.
+    let marker = crate::registry::VolumeMarker::read_from(&mp).map_err(|_| {
+        CaissonError::Message(format!(
+            "mount '{}' is not a verified Caisson volume (missing `.caisson-volume.json`); refusing to write `.caisson-cache`",
+            mp.display()
+        ))
+    })?;
+    if marker.managed_by != "caisson" {
+        return Err(CaissonError::Message(format!(
+            "mount '{}' has foreign ownership marker '{}'; refusing to write `.caisson-cache`",
+            mp.display(),
+            marker.managed_by
+        )));
+    }
+    Ok(mp.join(".caisson-cache"))
+}
+
+fn seed_worktree_into_cache(
+    caisson_root: &Path,
+    seed_parent: &Path,
+    target_wt: &Path,
+    repo_id: &str,
+    cow_entries: &[String],
+    dry_run: bool,
+) -> Result<WtSeedReport> {
+    let seed_dir = seed_parent.join(repo_id);
+    let mut present_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut skipped_entries = Vec::new();
+    let mut lockfiles_to_clone: Vec<String> = Vec::new();
+
+    for entry in cow_entries {
+        let Ok(rel) = validate_relative_cow_entry(entry) else {
+            skipped_entries.push(entry.clone());
+            continue;
+        };
+        if ensure_no_symlink_escape(target_wt, &rel).is_err() {
+            skipped_entries.push(entry.clone());
+            continue;
+        }
+        let src = target_wt.join(&rel);
+        // Only publish dependency directories (never arbitrary regular files or symlinks).
+        if fs::symlink_metadata(&src)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            if !same_volume(&src, target_wt).unwrap_or(false) {
+                skipped_entries.push(entry.clone());
+                continue;
+            }
+            present_entries.push((entry.clone(), rel));
+            for lf in lockfiles_for_entry(entry) {
+                let lf_path = target_wt.join(lf);
+                if fs::symlink_metadata(&lf_path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false)
+                    && !lockfiles_to_clone.iter().any(|x| x == lf)
+                {
+                    lockfiles_to_clone.push((*lf).to_string());
+                }
+            }
+        } else {
+            skipped_entries.push(entry.clone());
+        }
+    }
+
+    if present_entries.is_empty() || dry_run {
+        return Ok(WtSeedReport {
+            repo_id: repo_id.to_string(),
+            source_worktree: target_wt.display().to_string(),
+            seed_path: seed_dir.display().to_string(),
+            dry_run,
+            seeded_entries: present_entries.into_iter().map(|(e, _)| e).collect(),
+            seeded_lockfiles: lockfiles_to_clone,
+            skipped_entries,
+        });
+    }
+
+    ensure_non_symlink_dir(seed_parent, "warm seed cache root")?;
+    if !same_volume(seed_parent, target_wt).unwrap_or(false) {
+        return Err(CaissonError::Message(format!(
+            "cannot seed across volumes ('{}' -> '{}')",
+            target_wt.display(),
+            seed_parent.display()
+        )));
+    }
+
+    let tmp_dir = seed_parent.join(format!(".seed-tmp-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&tmp_dir)?;
+
+    let stage_result: Result<(Vec<String>, Vec<String>)> = (|| {
+        let mut seeded = Vec::new();
+        for (entry, rel) in &present_entries {
+            let src = target_wt.join(rel);
+            let dst = tmp_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            clone_path(&src, &dst)?;
+            seeded.push(entry.clone());
+        }
+        let mut cloned_locks = Vec::new();
+        for lf in &lockfiles_to_clone {
+            let src = target_wt.join(lf);
+            let dst = tmp_dir.join(lf);
+            // Fail staging if an expected lockfile cannot be cloned so we never publish a
+            // lockfile-less or inconsistent warm seed.
+            clone_path(&src, &dst)?;
+            cloned_locks.push(lf.clone());
+        }
+        Ok((seeded, cloned_locks))
+    })();
+
+    let (seeded_entries, seeded_lockfiles) = match stage_result {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
+
+    // Acquire exclusive per-seed lock across atomic publication and retirement so concurrent
+    // hydrators (holding `LOCK_SH`) always observe a consistent lockfile + dependency pair.
+    let _seed_lock = SeedLock::acquire_for_seed_dir(&seed_dir, true);
+
+    // Publish atomically: when a previous warm seed exists, use APFS `renamex_np(RENAME_SWAP)` so
+    // there is never a window with a missing seed, then retire the old tree (now at `tmp_dir`).
+    if let Ok(meta) = fs::symlink_metadata(&seed_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(CaissonError::Message(format!(
+                "refusing to replace symlink or non-directory warm seed '{}'",
+                seed_dir.display()
+            )));
+        }
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_tmp = CString::new(tmp_dir.as_os_str().as_bytes())
+            .map_err(|_| CaissonError::Message("invalid temporary seed path".to_string()))?;
+        let c_seed = CString::new(seed_dir.as_os_str().as_bytes())
+            .map_err(|_| CaissonError::Message("invalid seed path".to_string()))?;
+        let rc = unsafe { libc::renamex_np(c_tmp.as_ptr(), c_seed.as_ptr(), libc::RENAME_SWAP) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(CaissonError::Io(err));
+        }
+        // `tmp_dir` now holds the retired previous seed; trash or remove asynchronously.
+        if caisson_root.exists() && same_volume(caisson_root, &tmp_dir).unwrap_or(false) {
+            let _ = trash_worktree(caisson_root, &tmp_dir, false);
+        } else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    } else if let Err(e) = fs::rename(&tmp_dir, &seed_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(CaissonError::Io(e));
+    }
+
+    Ok(WtSeedReport {
+        repo_id: repo_id.to_string(),
+        source_worktree: target_wt.display().to_string(),
+        seed_path: seed_dir.display().to_string(),
+        dry_run: false,
+        seeded_entries,
+        seeded_lockfiles,
+        skipped_entries,
     })
 }
 

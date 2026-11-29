@@ -1,6 +1,6 @@
 ---
 name: caisson
-description: Use Caisson on macOS when you would otherwise run `git worktree add` yourself, OR when entering a fresh git worktree with missing `node_modules` / `.venv` to hydrate dependencies instantaneously via APFS Copy-on-Write (`caisson wt hydrate`). Let the host manage worktrees when it owns them (T3 Code `workspaceStrategy`, Claude Code worktree isolation, or IDE worktree managers).
+description: Use Caisson on macOS when creating/managing git worktrees (`caisson wt add/rm/ls`), hydrating fresh worktrees via APFS Copy-on-Write (`caisson wt hydrate`), redirecting package/build caches (`caisson cache setup` for pnpm/uv/npm/sccache/go), auditing macOS daemon/storage overhead (`caisson doctor`), or migrating repositories onto `/Volumes/caisson`. Let the host manage worktrees when it owns them (T3 Code `workspaceStrategy`, Claude Code worktree isolation, or IDE worktree managers).
 ---
 
 # Caisson (macOS APFS Worktrees & CoW Hydration)
@@ -65,6 +65,9 @@ caisson wt hydrate [--dry-run] [--fallback-install] [--run-post-create] --json
 caisson wt ls --json
 caisson wt ls --all --json
 
+# Snapshot a clean hydrated worktree's deps + lockfiles into the same-volume warm cache
+caisson wt seed --json
+
 # Print canonical filesystem path of a worktree
 caisson wt path <slug-or-branch>
 
@@ -76,9 +79,34 @@ caisson wt rm <slug-or-branch> --force --json
 # Preview inactive worktrees eligible for cleanup (dry-run by default)
 caisson wt prune --inactive 7d --json
 
-# Read-only macOS daemon & storage health audit
+# Inspect or redirect shared package/build caches (pnpm, uv, npm, sccache, go) onto Caisson (zero sudo)
+caisson cache status --json
+caisson cache setup --dry-run --json
+
+# Read-only macOS daemon & storage health audit (and volume disk breakdown)
 caisson doctor --json
+caisson status --breakdown --json
 ```
+
+## Progressive Setup & Repo Migration ("Swim, Snorkel, Dive")
+
+Caisson never requires moving `~/workspace` or `~/code`. Guide users progressively based on their actual setup:
+
+1. **Swim (worktrees only, zero repo moves):** Keep repos where they are; create/hydrate worktrees on `/Volumes/caisson`. Run `caisson wt seed --json` from a clean, hydrated worktree so CoW hydration stays warm even if all feature worktrees are pruned.
+2. **Snorkel (shared caches, zero repo moves):** If `caisson doctor --json` reports `UNSHIELDED_PACKAGE_CACHES`, suggest `caisson cache setup` (zero `sudo`). It redirects concurrency-safe caches (`pnpm`, `uv`, `npm` via native tool configs so both terminals and GUI/agent hosts inherit them; `sccache` and `go` via mount-guarded `shell-init` exports). Never share `CARGO_TARGET_DIR` globally across parallel Rust agents. Note that native configs persist when a removable SSD is unplugged, so prefer internal `/Volumes/caisson` or run `caisson cache reset` before disconnecting an external drive.
+3. **Dive (optional repo relocation behind symlinks):** When a user asks to move a workspace or heavy repo onto `/Volumes/caisson`, follow this **4-gate reversible playbook**:
+   - **Gate 1 (Read-only audit & approval before copying):**
+     - Run `caisson doctor --json`, `caisson status --json`, `git worktree list`, and `du -sh` (per top-level repo if the user asked about a whole `~/workspace` folder). Default to moving the 1-2 heaviest actively-built repos individually behind symlinks rather than blindly relocating unrelated projects.
+     - Verify dual-copy headroom (original + copy coexist until verified) and confirm no active build (`ninja`, `cargo`, `xcodebuild`) or DB is writing to the repo.
+     - Identify untracked non-git files (secrets, signing certs, local evidence/logs/profiles) that rely on Time Machine, since Caisson volumes are Time-Machine-excluded. Present the plan and disk math to the user before copying.
+   - **Gate 2 (Copy & dry-run while original stays untouched):**
+     - Copy with **`ditto`** (preserves nanosecond `mtime`s and hardlinks; **never** use stock macOS `/usr/bin/rsync`, which truncates nanoseconds and invalidates Ninja `.ninja_deps`, and **never** use `cp -a`, which breaks hardlinks). Skip APFS CoW snapshot directories (e.g., `out-snapshots/`) so cross-volume copies do not expand shared blocks, then re-snapshot on `/Volumes/caisson`.
+     - Check for embedded absolute paths (`.venv/bin/*`, `build.ninja`, `args.gn`) and run a build dry-run (expect ~0 steps) on the copy before swapping.
+   - **Gate 3 (Reversible symlink swap):**
+     - Warn if the active shell/agent CWD is inside the repo being moved.
+     - Rename the original to `<repo>.pre-caisson`, create a symlink `<repo> -> /Volumes/caisson/...`, run `git -C <repo> worktree repair`, and re-verify the dry-run through the symlink.
+   - **Gate 4 (Explicit cleanup approval):**
+     - **Never delete `<repo>.pre-caisson` automatically.** Keep it until a real build passes and the user explicitly approves deletion.
 
 ## Optional `.caisson.toml` & Large Repos
 

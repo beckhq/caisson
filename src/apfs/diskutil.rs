@@ -326,6 +326,14 @@ pub fn validate_volume_name(name: &str) -> Result<()> {
                 .to_string(),
         });
     }
+    if uuid::Uuid::parse_str(name).is_ok() {
+        return Err(CaissonError::InvalidVolumeName {
+            name: name.to_string(),
+            reason:
+                "UUID-shaped volume names are rejected to prevent shadowing another volume's UUID"
+                    .to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -400,16 +408,29 @@ pub fn verify_destroy_safety(
     live_mount_point: Option<&Path>,
     verify_live_mount_identity: bool,
 ) -> Result<VerifiedDestroyTarget> {
-    // Check 1: Registry presence
-    let registered = registry
-        .find_by_name(target)
-        .or_else(|| registry.find_by_uuid(target))
-        .ok_or_else(|| CaissonError::DestroySafetyViolation {
-            volume: target.to_string(),
-            reason: "volume is not present in Caisson's registry; refusing to destroy unmanaged APFS volume"
-                .to_string(),
-        })?
-        .clone();
+    // Check 1: Registry presence (fail closed if target ambiguously matches both a name and a
+    // different volume's UUID).
+    let by_name = registry.find_by_name(target);
+    let by_uuid = registry.find_by_uuid(target);
+    let registered = match (by_name, by_uuid) {
+        (Some(n), Some(u)) if !n.uuid.eq_ignore_ascii_case(&u.uuid) => {
+            return Err(CaissonError::DestroySafetyViolation {
+                volume: target.to_string(),
+                reason: format!(
+                    "ambiguous target '{target}' matches volume '{}' by name and '{}' by UUID; refusing to destroy",
+                    n.uuid, u.name
+                ),
+            });
+        }
+        (Some(v), _) | (None, Some(v)) => v.clone(),
+        (None, None) => {
+            return Err(CaissonError::DestroySafetyViolation {
+                volume: target.to_string(),
+                reason: "volume is not present in Caisson's registry; refusing to destroy unmanaged APFS volume"
+                    .to_string(),
+            });
+        }
+    };
 
     // Check 2: Live APFS volume & non-system role guard
     let (_, live_volume) = apfs_list
@@ -1212,5 +1233,40 @@ mod tests {
         fs::create_dir(&target).unwrap();
         symlink(&target, &link).unwrap();
         assert!(validate_safe_custom_mount_dir(&link, false).is_err());
+    }
+
+    #[test]
+    fn rejects_uuid_shaped_volume_names_and_ambiguous_destroy_targets() {
+        assert!(validate_volume_name("11111111-2222-3333-4444-555555555555").is_err());
+
+        // Even if a legacy registry already had a volume whose name matched another volume's UUID,
+        // `verify_destroy_safety` must fail closed on the ambiguous target.
+        let mount_a = tempdir().unwrap();
+        let mount_b = tempdir().unwrap();
+        let vol_a = sample_registered(
+            "11111111-2222-3333-4444-555555555555",
+            "caisson",
+            mount_a.path(),
+        );
+        let vol_b = sample_registered(
+            "99999999-8888-7777-6666-555555555555",
+            "11111111-2222-3333-4444-555555555555",
+            mount_b.path(),
+        );
+        let mut reg = VolumeRegistry::default();
+        reg.upsert(vol_a);
+        reg.upsert(vol_b);
+
+        let apfs = ApfsListPlist { containers: vec![] };
+        let err = verify_destroy_safety(
+            "11111111-2222-3333-4444-555555555555",
+            &reg,
+            &apfs,
+            Some(mount_b.path()),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CaissonError::DestroySafetyViolation { .. }));
+        assert!(err.to_string().contains("ambiguous target"));
     }
 }
