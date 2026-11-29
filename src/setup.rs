@@ -29,6 +29,8 @@ use std::process::{Command, Stdio};
 const SUDO_BIN: &str = "/usr/bin/sudo";
 const DEV_TOOLS_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.PrivacySecurity.Settings?Privacy_DevTools";
+const FULL_DISK_ACCESS_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.PrivacySecurity.Settings?Privacy_AllFiles";
 
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
@@ -763,10 +765,60 @@ pub fn run_setup(
                         stderr: "volume initialization failed".to_string(),
                     });
                 }
+                let mut shield_warnings: Vec<(String, String)> = Vec::new();
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                     if let Some(actual_mp) = val["mount_point"].as_str() {
                         if !actual_mp.is_empty() {
                             volume_mount = actual_mp.to_string();
+                        }
+                    }
+                    if let Some(steps) = val["shield_report"]["steps"].as_array() {
+                        for step in steps {
+                            if step["status"].as_str() == Some("warning") {
+                                let name = step["step"].as_str().unwrap_or("shield").to_string();
+                                let detail = step["detail"].as_str().unwrap_or("").to_string();
+                                shield_warnings.push((name, detail));
+                            }
+                        }
+                    }
+                }
+                if !shield_warnings.is_empty() {
+                    let mut needs_fda = false;
+                    for (step_name, detail) in &shield_warnings {
+                        if detail.contains("Full Disk Access") {
+                            needs_fda = true;
+                        }
+                        print_rail_line(
+                            &format!(
+                                "{} Shield warning ({step_name}): {}",
+                                pal.warn("!"),
+                                if detail.is_empty() {
+                                    "needs Full Disk Access"
+                                } else {
+                                    detail.as_str()
+                                }
+                            ),
+                            &pal,
+                        );
+                    }
+                    if needs_fda {
+                        let over_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+                            || std::env::var_os("SSH_TTY").is_some();
+                        if over_ssh {
+                            print_rail_line(
+                                &pal.dim(&format!(
+                                    "Running over SSH; enable Full Disk Access on the Mac desktop, then run `sudo caisson vol shield {volume_name}`."
+                                )),
+                                &pal,
+                            );
+                        } else if confirm(
+                            "Open System Settings -> Privacy & Security -> Full Disk Access now?",
+                            false,
+                            &pal,
+                        )? {
+                            let _ = Command::new("open")
+                                .arg(FULL_DISK_ACCESS_SETTINGS_URL)
+                                .status();
                         }
                     }
                 }

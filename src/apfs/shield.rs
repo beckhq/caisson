@@ -132,7 +132,8 @@ pub fn apply_shields(mount_point: &Path, opts: &ShieldOptions) -> Result<ShieldA
     }
 
     // Open mount root once without following symlinks.
-    let root_fd = open_dir_nofollow(mount_point)?;
+    let root_fd = open_dir_nofollow(mount_point)
+        .map_err(|e| wrap_shield_err("open_mount_root", mount_point, e))?;
 
     // Step 1: mdutil -i off <mountpoint>
     let mdutil_cmd = format!("mdutil -i off {mp}");
@@ -152,46 +153,70 @@ pub fn apply_shields(mount_point: &Path, opts: &ShieldOptions) -> Result<ShieldA
     });
 
     // Step 2: <mountpoint>/.metadata_never_index (0444, no-follow)
-    write_readonly_marker_at(&root_fd, ".metadata_never_index")?;
+    let never_index_path = mount_point.join(".metadata_never_index");
+    write_readonly_marker_at(&root_fd, ".metadata_never_index")
+        .map_err(|e| wrap_shield_err("metadata_never_index", &never_index_path, e))?;
     steps.push(ShieldStepResult {
         step: "metadata_never_index".to_string(),
         command: None,
         status: "applied".to_string(),
-        detail: Some(
-            mount_point
-                .join(".metadata_never_index")
-                .display()
-                .to_string(),
-        ),
+        detail: Some(never_index_path.display().to_string()),
     });
 
     // Step 3: <mountpoint>/.fseventsd/no_log (descriptor-relative, no-follow)
-    ensure_fseventsd_no_log_at(&root_fd)?;
-    steps.push(ShieldStepResult {
-        step: "fseventsd_no_log".to_string(),
-        command: None,
-        status: "applied".to_string(),
-        detail: Some(mount_point.join(".fseventsd/no_log").display().to_string()),
-    });
+    let nolog_path = mount_point.join(".fseventsd/no_log");
+    match ensure_fseventsd_no_log_at(&root_fd)
+        .map_err(|e| wrap_shield_err("fseventsd_no_log", &nolog_path, e))?
+    {
+        FseventsdOutcome::Applied => {
+            steps.push(ShieldStepResult {
+                step: "fseventsd_no_log".to_string(),
+                command: None,
+                status: "applied".to_string(),
+                detail: Some(nolog_path.display().to_string()),
+            });
+        }
+        FseventsdOutcome::BlockedByTcc(err) => {
+            steps.push(ShieldStepResult {
+                step: "fseventsd_no_log".to_string(),
+                command: None,
+                status: "warning".to_string(),
+                detail: Some(format_tcc_warning("fseventsd_no_log", &nolog_path, &err)),
+            });
+        }
+    }
 
     // Step 4: <mountpoint>/.Trashes (0-byte regular file, mode 0444; rmdir-only removal of empty dirs)
-    let trashes_replaced = ensure_trashes_blocked_at(&root_fd)?;
-    if trashes_replaced {
-        steps.push(ShieldStepResult {
-            step: "block_trashes".to_string(),
-            command: None,
-            status: "applied".to_string(),
-            detail: Some(mount_point.join(".Trashes").display().to_string()),
-        });
-    } else {
-        steps.push(ShieldStepResult {
-            step: "block_trashes".to_string(),
-            command: None,
-            status: "skipped".to_string(),
-            detail: Some(
-                "non-empty .Trashes directory containing files already exists".to_string(),
-            ),
-        });
+    let trashes_path = mount_point.join(".Trashes");
+    match ensure_trashes_blocked_at(&root_fd)
+        .map_err(|e| wrap_shield_err("block_trashes", &trashes_path, e))?
+    {
+        TrashesOutcome::Applied => {
+            steps.push(ShieldStepResult {
+                step: "block_trashes".to_string(),
+                command: None,
+                status: "applied".to_string(),
+                detail: Some(trashes_path.display().to_string()),
+            });
+        }
+        TrashesOutcome::SkippedNonEmpty => {
+            steps.push(ShieldStepResult {
+                step: "block_trashes".to_string(),
+                command: None,
+                status: "skipped".to_string(),
+                detail: Some(
+                    "non-empty .Trashes directory containing files already exists".to_string(),
+                ),
+            });
+        }
+        TrashesOutcome::BlockedByTcc(err) => {
+            steps.push(ShieldStepResult {
+                step: "block_trashes".to_string(),
+                command: None,
+                status: "warning".to_string(),
+                detail: Some(format_tcc_warning("block_trashes", &trashes_path, &err)),
+            });
+        }
     }
 
     // Step 5: tmutil addexclusion -v <mountpoint> (volume UUID exclusion; requires root + Full Disk Access)
@@ -246,7 +271,8 @@ pub fn apply_shields(mount_point: &Path, opts: &ShieldOptions) -> Result<ShieldA
     // Step 7: fchown <invoking-user>:staff on the opened mount root descriptor
     if let Some(ref owner) = opts.owner {
         let spec = format!("{owner}:staff");
-        fchown_user_staff(&root_fd, owner)?;
+        fchown_user_staff(&root_fd, owner)
+            .map_err(|e| wrap_shield_err("chown_mount", mount_point, e))?;
         steps.push(ShieldStepResult {
             step: "chown_mount".to_string(),
             command: Some(format!("chown {spec} {mp}")),
@@ -260,6 +286,52 @@ pub fn apply_shields(mount_point: &Path, opts: &ShieldOptions) -> Result<ShieldA
         dry_run: false,
         steps,
     })
+}
+
+const FDA_HINT: &str = "macOS TCC restricts protected volume metadata from terminals without Full Disk Access; grant Full Disk Access to your terminal in System Settings -> Privacy & Security -> Full Disk Access, then re-run `sudo caisson vol shield <name>`";
+
+fn is_eperm(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EPERM)
+}
+
+fn format_tcc_warning(step: &str, path: &Path, err: &std::io::Error) -> String {
+    format!(
+        "shield step '{step}' ({}) blocked by macOS TCC: {err} ({FDA_HINT})",
+        path.display()
+    )
+}
+
+fn wrap_shield_err(step: &str, path: &Path, err: CaissonError) -> CaissonError {
+    match err {
+        CaissonError::Io(io_err) if is_eperm(&io_err) => {
+            CaissonError::Message(format_tcc_warning(step, path, &io_err))
+        }
+        CaissonError::Io(io_err) => CaissonError::Message(format!(
+            "shield step '{step}' ({}) failed: {io_err}",
+            path.display()
+        )),
+        other => other,
+    }
+}
+
+#[derive(Debug)]
+enum FseventsdOutcome {
+    Applied,
+    BlockedByTcc(std::io::Error),
+}
+
+#[derive(Debug)]
+enum TrashesOutcome {
+    Applied,
+    SkippedNonEmpty,
+    BlockedByTcc(std::io::Error),
+}
+
+#[derive(Debug)]
+enum RemoveDirOutcome {
+    Removed,
+    NonEmpty,
+    BlockedByTcc(std::io::Error),
 }
 
 fn open_dir_nofollow(path: &Path) -> Result<OwnedFd> {
@@ -317,6 +389,11 @@ fn write_readonly_marker_at(dir_fd: &OwnedFd, name: &str) -> Result<()> {
                 "refusing to modify symlink or non-regular entry '{name}'"
             )));
         }
+        // Short-circuit when already a 0-byte 0444 regular file to stay idempotent and avoid
+        // triggering macOS TCC (`com.apple.macl`) EPERM on `.Trashes` during re-shielding.
+        if st.st_size == 0 && (st.st_mode & 0o777) == 0o444 {
+            return Ok(());
+        }
         // Temporarily make writable (no-follow) so non-root unit tests or existing 0444 files open cleanly.
         let _ = unsafe {
             libc::fchmodat(
@@ -360,30 +437,90 @@ fn write_readonly_marker_at(dir_fd: &OwnedFd, name: &str) -> Result<()> {
 }
 
 /// Create `.fseventsd` directory (rejecting symlinks) and `.fseventsd/no_log` regular file.
-fn ensure_fseventsd_no_log_at(root_fd: &OwnedFd) -> Result<()> {
+fn ensure_fseventsd_no_log_at(root_fd: &OwnedFd) -> Result<FseventsdOutcome> {
     let c_dir = CString::new(".fseventsd").unwrap();
     let rc = unsafe { libc::mkdirat(root_fd.as_raw_fd(), c_dir.as_ptr(), 0o755) };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
+        if is_eperm(&err) {
+            return Ok(FseventsdOutcome::BlockedByTcc(err));
+        }
         if err.raw_os_error() != Some(libc::EEXIST) {
             return Err(CaissonError::Io(err));
         }
     }
 
     // Open `.fseventsd` with O_DIRECTORY | O_NOFOLLOW (fails immediately if symlink).
-    let fs_fd = open_subdir_nofollow(root_fd, ".fseventsd").map_err(|e| {
-        CaissonError::Message(format!(
-            "refusing to enter `.fseventsd` (symlink or invalid directory): {e}"
-        ))
-    })?;
+    let fs_fd = match open_subdir_nofollow(root_fd, ".fseventsd") {
+        Ok(fd) => fd,
+        Err(CaissonError::Io(err)) if is_eperm(&err) => {
+            // Confirm `.fseventsd` is a real directory (not a symlink) before classifying as TCC.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let is_dir = unsafe {
+                libc::fstatat(
+                    root_fd.as_raw_fd(),
+                    c_dir.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+            if is_dir {
+                return Ok(FseventsdOutcome::BlockedByTcc(err));
+            }
+            return Err(CaissonError::Message(format!(
+                "refusing to enter `.fseventsd` (symlink or invalid directory): {err}"
+            )));
+        }
+        Err(e) => {
+            return Err(CaissonError::Message(format!(
+                "refusing to enter `.fseventsd` (symlink or invalid directory): {e}"
+            )));
+        }
+    };
 
     // Allow unprivileged `stat(".fseventsd/no_log")` via execute/search bit (`0711`) while
-    // keeping `.fseventsd` non-listable and root-only writable.
-    if unsafe { libc::fchmod(fs_fd.as_raw_fd(), 0o711) } != 0 {
-        return Err(CaissonError::Io(std::io::Error::last_os_error()));
+    // keeping `.fseventsd` non-listable and root-only writable. Skip redundant `fchmod` if
+    // already `0711` to stay idempotent under macOS TCC.
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    let needs_chmod = if unsafe { libc::fstat(fs_fd.as_raw_fd(), &mut dir_st) } == 0 {
+        (dir_st.st_mode & 0o777) != 0o711
+    } else {
+        true
+    };
+    let mut chmod_tcc_err: Option<std::io::Error> = None;
+    if needs_chmod && unsafe { libc::fchmod(fs_fd.as_raw_fd(), 0o711) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if is_eperm(&err) {
+            chmod_tcc_err = Some(err);
+        } else {
+            return Err(CaissonError::Io(err));
+        }
     }
 
     let c_nolog = CString::new("no_log").unwrap();
+    let mut nolog_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            fs_fd.as_raw_fd(),
+            c_nolog.as_ptr(),
+            &mut nolog_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        if (nolog_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(CaissonError::Message(
+                "refusing to use non-regular `.fseventsd/no_log`".to_string(),
+            ));
+        }
+        // Already a regular file; no write needed.
+        return Ok(match chmod_tcc_err {
+            Some(err) => FseventsdOutcome::BlockedByTcc(err),
+            None => FseventsdOutcome::Applied,
+        });
+    }
+
     let raw_fd = unsafe {
         libc::openat(
             fs_fd.as_raw_fd(),
@@ -393,7 +530,11 @@ fn ensure_fseventsd_no_log_at(root_fd: &OwnedFd) -> Result<()> {
         )
     };
     if raw_fd < 0 {
-        return Err(CaissonError::Io(std::io::Error::last_os_error()));
+        let err = std::io::Error::last_os_error();
+        if is_eperm(&err) {
+            return Ok(FseventsdOutcome::BlockedByTcc(err));
+        }
+        return Err(CaissonError::Io(err));
     }
     let file_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let mut fst: libc::stat = unsafe { std::mem::zeroed() };
@@ -405,15 +546,18 @@ fn ensure_fseventsd_no_log_at(root_fd: &OwnedFd) -> Result<()> {
             "refusing to use non-regular `.fseventsd/no_log`".to_string(),
         ));
     }
-    Ok(())
+    Ok(match chmod_tcc_err {
+        Some(err) => FseventsdOutcome::BlockedByTcc(err),
+        None => FseventsdOutcome::Applied,
+    })
 }
 
 /// Replace an empty `.Trashes` directory tree (only empty subdirectories, removed exclusively via
 /// atomic `unlinkat(..., AT_REMOVEDIR)`) with a 0-byte `0444` regular file.
 ///
-/// Returns `Ok(true)` if `.Trashes` is now a 0-byte read-only file, or `Ok(false)` if `.Trashes`
-/// contains user files and was safely left untouched. Rejects symlinks with an error.
-fn ensure_trashes_blocked_at(root_fd: &OwnedFd) -> Result<bool> {
+/// Rejects symlinks with an error and degrades macOS TCC `EPERM` to `BlockedByTcc` so remaining
+/// shields (`tmutil`, `noatime`, `chown`) still complete.
+fn ensure_trashes_blocked_at(root_fd: &OwnedFd) -> Result<TrashesOutcome> {
     let c_trashes = CString::new(".Trashes").unwrap();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let exists = unsafe {
@@ -428,19 +572,29 @@ fn ensure_trashes_blocked_at(root_fd: &OwnedFd) -> Result<bool> {
     if exists {
         match st.st_mode & libc::S_IFMT {
             libc::S_IFREG => {
-                write_readonly_marker_at(root_fd, ".Trashes")?;
-                return Ok(true);
+                if st.st_size == 0 && (st.st_mode & 0o777) == 0o444 {
+                    return Ok(TrashesOutcome::Applied);
+                }
+                return match write_readonly_marker_at(root_fd, ".Trashes") {
+                    Ok(()) => Ok(TrashesOutcome::Applied),
+                    Err(CaissonError::Io(err)) if is_eperm(&err) => {
+                        Ok(TrashesOutcome::BlockedByTcc(err))
+                    }
+                    Err(e) => Err(e),
+                };
             }
             libc::S_IFLNK => {
                 return Err(CaissonError::Message(
                     "refusing to modify symlinked `.Trashes`".to_string(),
                 ));
             }
-            libc::S_IFDIR => {
-                if !remove_empty_dir_tree_at(root_fd, ".Trashes")? {
-                    return Ok(false);
+            libc::S_IFDIR => match remove_empty_dir_tree_at(root_fd, ".Trashes")? {
+                RemoveDirOutcome::Removed => {}
+                RemoveDirOutcome::NonEmpty => return Ok(TrashesOutcome::SkippedNonEmpty),
+                RemoveDirOutcome::BlockedByTcc(err) => {
+                    return Ok(TrashesOutcome::BlockedByTcc(err));
                 }
-            }
+            },
             _ => {
                 return Err(CaissonError::Message(
                     "refusing to modify non-regular `.Trashes` entry".to_string(),
@@ -449,18 +603,24 @@ fn ensure_trashes_blocked_at(root_fd: &OwnedFd) -> Result<bool> {
         }
     }
 
-    write_readonly_marker_at(root_fd, ".Trashes")?;
-    Ok(true)
+    match write_readonly_marker_at(root_fd, ".Trashes") {
+        Ok(()) => Ok(TrashesOutcome::Applied),
+        Err(CaissonError::Io(err)) if is_eperm(&err) => Ok(TrashesOutcome::BlockedByTcc(err)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove a directory tree ONLY if every node inside it is an empty directory, using
 /// `openat(O_DIRECTORY | O_NOFOLLOW)` and `unlinkat(AT_REMOVEDIR)` exclusively.
 /// Never calls `unlink()` on any file or symlink; if any file exists or races in, `rmdir`
-/// atomically fails with `ENOTEMPTY` and returns `Ok(false)`.
-fn remove_empty_dir_tree_at(parent_fd: &OwnedFd, name: &str) -> Result<bool> {
+/// atomically fails with `ENOTEMPTY` and returns `Ok(RemoveDirOutcome::NonEmpty)`.
+fn remove_empty_dir_tree_at(parent_fd: &OwnedFd, name: &str) -> Result<RemoveDirOutcome> {
     let dir_fd = match open_subdir_nofollow(parent_fd, name) {
         Ok(fd) => fd,
-        Err(_) => return Ok(false),
+        Err(CaissonError::Io(err)) if is_eperm(&err) => {
+            return Ok(RemoveDirOutcome::BlockedByTcc(err));
+        }
+        Err(_) => return Ok(RemoveDirOutcome::NonEmpty),
     };
 
     // Duplicate fd because `fdopendir` takes ownership of the fd it receives.
@@ -513,12 +673,13 @@ fn remove_empty_dir_tree_at(parent_fd: &OwnedFd, name: &str) -> Result<bool> {
     unsafe { libc::closedir(dir_ptr) };
 
     if has_non_dir {
-        return Ok(false);
+        return Ok(RemoveDirOutcome::NonEmpty);
     }
 
     for sub in subdirs {
-        if !remove_empty_dir_tree_at(&dir_fd, &sub)? {
-            return Ok(false);
+        match remove_empty_dir_tree_at(&dir_fd, &sub)? {
+            RemoveDirOutcome::Removed => {}
+            other => return Ok(other),
         }
     }
     drop(dir_fd);
@@ -528,11 +689,14 @@ fn remove_empty_dir_tree_at(parent_fd: &OwnedFd, name: &str) -> Result<bool> {
     if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
         let err = std::io::Error::last_os_error();
         if matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) {
-            return Ok(false);
+            return Ok(RemoveDirOutcome::NonEmpty);
+        }
+        if is_eperm(&err) {
+            return Ok(RemoveDirOutcome::BlockedByTcc(err));
         }
         return Err(CaissonError::Io(err));
     }
-    Ok(true)
+    Ok(RemoveDirOutcome::Removed)
 }
 
 /// Apply `fchown(root_fd, uid, gid)` for `<user>:staff` directly on the open directory descriptor.
@@ -733,7 +897,10 @@ mod tests {
         fs::create_dir_all(mount.join(".Trashes/501")).unwrap();
         let root_fd = open_dir_nofollow(&mount).unwrap();
 
-        assert!(ensure_trashes_blocked_at(&root_fd).unwrap());
+        assert!(matches!(
+            ensure_trashes_blocked_at(&root_fd).unwrap(),
+            TrashesOutcome::Applied
+        ));
         assert!(fs::symlink_metadata(mount.join(".Trashes"))
             .unwrap()
             .is_file());
@@ -744,11 +911,89 @@ mod tests {
         fs::write(mount2.join(".Trashes/501/keep.txt"), "data").unwrap();
         let root_fd2 = open_dir_nofollow(&mount2).unwrap();
 
-        assert!(!ensure_trashes_blocked_at(&root_fd2).unwrap());
+        assert!(matches!(
+            ensure_trashes_blocked_at(&root_fd2).unwrap(),
+            TrashesOutcome::SkippedNonEmpty
+        ));
         assert_eq!(
             fs::read_to_string(mount2.join(".Trashes/501/keep.txt")).unwrap(),
             "data"
         );
+    }
+
+    #[test]
+    fn marker_and_fseventsd_helpers_short_circuit_when_already_valid() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let root_fd = open_dir_nofollow(dir.path()).unwrap();
+
+        write_readonly_marker_at(&root_fd, ".metadata_never_index").unwrap();
+        assert!(matches!(
+            ensure_fseventsd_no_log_at(&root_fd).unwrap(),
+            FseventsdOutcome::Applied
+        ));
+        assert!(matches!(
+            ensure_trashes_blocked_at(&root_fd).unwrap(),
+            TrashesOutcome::Applied
+        ));
+
+        // Capture ctime/inode before re-running idempotently; short-circuit must avoid writes.
+        let mni_before = fs::symlink_metadata(dir.path().join(".metadata_never_index")).unwrap();
+        let tr_before = fs::symlink_metadata(dir.path().join(".Trashes")).unwrap();
+        let nl_before = fs::symlink_metadata(dir.path().join(".fseventsd/no_log")).unwrap();
+
+        write_readonly_marker_at(&root_fd, ".metadata_never_index").unwrap();
+        assert!(matches!(
+            ensure_fseventsd_no_log_at(&root_fd).unwrap(),
+            FseventsdOutcome::Applied
+        ));
+        assert!(matches!(
+            ensure_trashes_blocked_at(&root_fd).unwrap(),
+            TrashesOutcome::Applied
+        ));
+
+        let mni_after = fs::symlink_metadata(dir.path().join(".metadata_never_index")).unwrap();
+        let tr_after = fs::symlink_metadata(dir.path().join(".Trashes")).unwrap();
+        let nl_after = fs::symlink_metadata(dir.path().join(".fseventsd/no_log")).unwrap();
+        assert_eq!(mni_before.ctime_nsec(), mni_after.ctime_nsec());
+        assert_eq!(tr_before.ctime_nsec(), tr_after.ctime_nsec());
+        assert_eq!(nl_before.ctime_nsec(), nl_after.ctime_nsec());
+    }
+
+    #[test]
+    fn fseventsd_helper_rejects_symlinked_no_log() {
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        let mount = dir.path().join("mount");
+        fs::create_dir_all(mount.join(".fseventsd")).unwrap();
+        symlink(&victim, mount.join(".fseventsd/no_log")).unwrap();
+
+        let root_fd = open_dir_nofollow(&mount).unwrap();
+        assert!(ensure_fseventsd_no_log_at(&root_fd).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn wrap_shield_err_adds_step_path_and_fda_hint_on_eperm() {
+        let eperm = CaissonError::Io(std::io::Error::from_raw_os_error(libc::EPERM));
+        let wrapped = wrap_shield_err(
+            "block_trashes",
+            Path::new("/Volumes/caisson/.Trashes"),
+            eperm,
+        );
+        let msg = wrapped.to_string();
+        assert!(msg.contains("block_trashes"), "msg: {msg}");
+        assert!(msg.contains("/Volumes/caisson/.Trashes"), "msg: {msg}");
+        assert!(msg.contains("Full Disk Access"), "msg: {msg}");
+
+        let enoent = CaissonError::Io(std::io::Error::from_raw_os_error(libc::ENOENT));
+        let wrapped2 = wrap_shield_err("open_mount_root", Path::new("/Volumes/missing"), enoent);
+        let msg2 = wrapped2.to_string();
+        assert!(msg2.contains("open_mount_root"), "msg2: {msg2}");
+        assert!(msg2.contains("/Volumes/missing"), "msg2: {msg2}");
+        assert!(!msg2.contains("Full Disk Access"), "msg2: {msg2}");
     }
 
     #[test]
@@ -762,8 +1007,14 @@ mod tests {
 
         let root_fd = open_dir_nofollow(dir.path()).unwrap();
         write_readonly_marker_at(&root_fd, ".metadata_never_index").unwrap();
-        ensure_fseventsd_no_log_at(&root_fd).unwrap();
-        ensure_trashes_blocked_at(&root_fd).unwrap();
+        assert!(matches!(
+            ensure_fseventsd_no_log_at(&root_fd).unwrap(),
+            FseventsdOutcome::Applied
+        ));
+        assert!(matches!(
+            ensure_trashes_blocked_at(&root_fd).unwrap(),
+            TrashesOutcome::Applied
+        ));
 
         let after = inspect_shields(dir.path());
         assert!(after.metadata_never_index);

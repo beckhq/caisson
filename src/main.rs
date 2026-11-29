@@ -4,6 +4,7 @@ use caisson::agents::{
     sync_installed_agent_skills, uninstall_agent_skills, AGENTS_MD_SNIPPET,
 };
 use caisson::apfs::clonefile::clone_path;
+use caisson::apfs::shield::ShieldStepResult;
 use caisson::apfs::volume::{
     build_status_report, create_volume, destroy_volume, discover_unregistered_caisson_volumes,
     list_registered_volumes, sanitize_display_label, shield_volume, CreateVolumeOptions, QuotaSpec,
@@ -40,6 +41,21 @@ struct ErrorPayload<'a> {
     error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_violation: Option<&'a caisson::error::QuotaViolation>,
+}
+
+fn print_shield_steps(steps: &[ShieldStepResult], indent: &str) {
+    for step in steps {
+        if let Some(ref cmd) = step.command {
+            println!("{indent}- [{}] {}: {}", step.status, step.step, cmd);
+        } else {
+            println!("{indent}- [{}] {}", step.status, step.step);
+        }
+        if matches!(step.status.as_str(), "warning" | "skipped") {
+            if let Some(ref detail) = step.detail {
+                println!("{indent}    {detail}");
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -170,13 +186,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     println!("  uuid: {uuid}");
                 }
                 println!("  shields ({} steps):", report.shield_report.steps.len());
-                for step in &report.shield_report.steps {
-                    if let Some(ref cmd) = step.command {
-                        println!("    - [{}] {}: {}", step.status, step.step, cmd);
-                    } else {
-                        println!("    - [{}] {}", step.status, step.step);
-                    }
-                }
+                print_shield_steps(&report.shield_report.steps, "    ");
                 if !dry_run {
                     let home = resolve_user_home();
                     if !no_agents {
@@ -250,6 +260,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                     if let Some(ref uuid) = report.uuid {
                         println!("  uuid: {uuid}");
                     }
+                    println!("  shields ({} steps):", report.shield_report.steps.len());
+                    print_shield_steps(&report.shield_report.steps, "    ");
                     if !dry_run {
                         let home = resolve_user_home();
                         if is_t3_installed(&home) {
@@ -345,13 +357,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 } else {
                     let prefix = if report.dry_run { "[dry-run] " } else { "" };
                     println!("{prefix}Shielded {}:", report.mount_point);
-                    for step in &report.steps {
-                        if let Some(ref cmd) = step.command {
-                            println!("  - [{}] {}: {}", step.status, step.step, cmd);
-                        } else {
-                            println!("  - [{}] {}", step.status, step.step);
-                        }
-                    }
+                    print_shield_steps(&report.steps, "  ");
                 }
             }
 
