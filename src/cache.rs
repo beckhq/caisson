@@ -71,11 +71,11 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "go",
         display_name: "Go build & module cache",
-        mechanism: CacheMechanism::ShellEnv,
+        mechanism: CacheMechanism::NativeConfig,
         subdir: "go",
         env_vars: &["GOMODCACHE", "GOCACHE"],
         legacy_rels: &["go/pkg/mod", "Library/Caches/go-build"],
-        note: "Exported via `caisson shell-init` as GOMODCACHE and GOCACHE (guarded by volume mount check)",
+        note: "Writes GOCACHE and GOMODCACHE in Go env config (works in terminals and GUI/agent apps; persistent across disconnects)",
     },
 ];
 
@@ -157,11 +157,13 @@ pub fn resolve_cache_root(config: &CaissonConfig, root_override: Option<&Path>) 
 }
 
 /// Environment overrides controlling tool config file discovery. Tests pass `CachePathEnv::isolated()`
-/// so unit tests never resolve or touch real user dotfiles via process `XDG_CONFIG_HOME` / `NPM_CONFIG_USERCONFIG`.
+/// so unit tests never resolve or touch real user dotfiles via process `XDG_CONFIG_HOME`,
+/// `NPM_CONFIG_USERCONFIG`, or `GOENV`.
 #[derive(Debug, Clone, Default)]
 pub struct CachePathEnv {
     pub xdg_config_home: Option<PathBuf>,
     pub npm_config_userconfig: Option<PathBuf>,
+    pub goenv: Option<PathBuf>,
 }
 
 impl CachePathEnv {
@@ -173,9 +175,13 @@ impl CachePathEnv {
         let npm_config_userconfig = std::env::var_os("NPM_CONFIG_USERCONFIG")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let goenv = std::env::var_os("GOENV")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             xdg_config_home,
             npm_config_userconfig,
+            goenv,
         }
     }
 
@@ -186,8 +192,8 @@ impl CachePathEnv {
 }
 
 /// Resolve the effective native config file path for a supported tool on macOS.
-/// Honors `XDG_CONFIG_HOME` (pnpm, uv) and `NPM_CONFIG_USERCONFIG` (npm), and uses macOS's
-/// native `~/Library/Preferences/pnpm/rc` default for pnpm when `XDG_CONFIG_HOME` is unset.
+/// Honors `XDG_CONFIG_HOME` (pnpm, uv), `NPM_CONFIG_USERCONFIG` (npm), and `GOENV` (go), using
+/// macOS's native defaults (`~/Library/Preferences/pnpm/rc`, `~/Library/Application Support/go/env`).
 pub fn config_file_for(home: &Path, tool_id: &str) -> Option<PathBuf> {
     config_file_for_with_env(home, tool_id, &CachePathEnv::from_process_env())
 }
@@ -222,6 +228,22 @@ pub fn config_file_for_with_env(home: &Path, tool_id: &str, env: &CachePathEnv) 
                 }
             } else {
                 Some(home.join(".npmrc"))
+            }
+        }
+        "go" => {
+            if let Some(ref custom) = env.goenv {
+                if custom.is_absolute() {
+                    Some(custom.clone())
+                } else {
+                    Some(home.join(custom))
+                }
+            } else {
+                Some(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("go")
+                        .join("env"),
+                )
             }
         }
         _ => None,
@@ -388,11 +410,38 @@ fn read_uv_cache_dir(home: &Path, path: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn read_go_env_paths(home: &Path, path: &Path) -> (Option<String>, Option<String>) {
+    (
+        read_ini_key(home, path, "GOCACHE"),
+        read_ini_key(home, path, "GOMODCACHE"),
+    )
+}
+
 fn current_native_value_at(home: &Path, cfg_path: &Path, tool_id: &str) -> Option<String> {
     match tool_id {
         "pnpm" => read_ini_key(home, cfg_path, "store-dir"),
         "uv" => read_uv_cache_dir(home, cfg_path),
         "npm" => read_ini_key(home, cfg_path, "cache"),
+        "go" => {
+            let (gocache, gomodcache) = read_go_env_paths(home, cfg_path);
+            match (gocache, gomodcache) {
+                (Some(b), Some(m)) => {
+                    let bp = Path::new(&b);
+                    let mp = Path::new(&m);
+                    if bp.file_name().and_then(|n| n.to_str()) == Some("build")
+                        && mp.file_name().and_then(|n| n.to_str()) == Some("pkg-mod")
+                        && bp.parent() == mp.parent()
+                    {
+                        bp.parent().map(|p| p.display().to_string())
+                    } else {
+                        Some(format!("GOCACHE={b}, GOMODCACHE={m}"))
+                    }
+                }
+                (Some(b), None) => Some(format!("GOCACHE={b}")),
+                (None, Some(m)) => Some(format!("GOMODCACHE={m}")),
+                (None, None) => None,
+            }
+        }
         _ => None,
     }
 }
@@ -1156,6 +1205,14 @@ pub fn setup_caches_with_env(
                     upsert_ini_key(home, p, "cache", &target_str, 0o600, 0o600)?;
                     written_cfg_file = Some(p.display().to_string());
                 }
+                "go" => {
+                    let p = cfg_file.as_ref().unwrap();
+                    let build_dir = target_dir.join("build").display().to_string();
+                    let mod_dir = target_dir.join("pkg-mod").display().to_string();
+                    upsert_ini_key(home, p, "GOCACHE", &build_dir, 0o644, 0o644)?;
+                    upsert_ini_key(home, p, "GOMODCACHE", &mod_dir, 0o644, 0o644)?;
+                    written_cfg_file = Some(p.display().to_string());
+                }
                 _ => {}
             }
         }
@@ -1329,7 +1386,29 @@ pub fn reset_caches_with_env(
                         remove_ini_key_if_exact(home, p, "cache", &expected_target, 0o600, 0o600)?;
                 }
             }
-            "sccache" | "go" if config.caches.enabled.iter().any(|e| e == spec.id) => {
+            "go" => {
+                if let Some(ref p) = cfg_file {
+                    let expected_build = Path::new(&expected_target)
+                        .join("build")
+                        .display()
+                        .to_string();
+                    let expected_mod = Path::new(&expected_target)
+                        .join("pkg-mod")
+                        .display()
+                        .to_string();
+                    changed |=
+                        remove_ini_key_if_exact(home, p, "GOCACHE", &expected_build, 0o644, 0o644)?;
+                    changed |= remove_ini_key_if_exact(
+                        home,
+                        p,
+                        "GOMODCACHE",
+                        &expected_mod,
+                        0o644,
+                        0o644,
+                    )?;
+                }
+            }
+            "sccache" if config.caches.enabled.iter().any(|e| e == spec.id) => {
                 needs_shell_init_refresh = true;
             }
             _ => {}
@@ -1506,8 +1585,11 @@ mod tests {
         let pnpm_rc_path = config_file_for_with_env(&home, "pnpm", &env).unwrap();
         let uv_toml_path = config_file_for_with_env(&home, "uv", &env).unwrap();
         let npmrc_path = config_file_for_with_env(&home, "npm", &env).unwrap();
+        let go_env_path = config_file_for_with_env(&home, "go", &env).unwrap();
         fs::create_dir_all(pnpm_rc_path.parent().unwrap()).unwrap();
         fs::create_dir_all(uv_toml_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(go_env_path.parent().unwrap()).unwrap();
+        fs::write(&go_env_path, "# keep go comment\nGOPROXY=direct\n").unwrap();
 
         // Pre-populate user settings + comments (including quoted `"cache-dir"` key) that must be handled.
         fs::write(&pnpm_rc_path, "auto-install-peers = true\n# pnpm comment\n").unwrap();
@@ -1573,14 +1655,21 @@ mod tests {
         assert!(npmrc.contains("_authToken=secret"));
         assert!(npmrc.contains("cache="));
 
+        let go_env = fs::read_to_string(&go_env_path).unwrap();
+        assert!(go_env.contains("# keep go comment"));
+        assert!(go_env.contains("GOPROXY=direct"));
+        assert!(go_env.contains("GOCACHE="));
+        assert!(go_env.contains("GOMODCACHE="));
+
         // Inspect reflects configured state.
         let status = inspect_caches_with_env(&home, &cfg, None, false, false, &env);
         assert!(status.tools.iter().all(|t| t.configured));
 
-        // Reset removes from the exact recorded config files even if XDG env changes later!
+        // Reset removes from the exact recorded config files even if XDG/GOENV env changes later!
         let shifted_env = CachePathEnv {
             xdg_config_home: Some(dir.path().join("other-xdg")),
             npm_config_userconfig: Some(dir.path().join("other-npmrc")),
+            goenv: Some(dir.path().join("other-go-env")),
         };
         let reset =
             reset_caches_with_env(&home, &mut cfg, None, &[], true, false, &shifted_env).unwrap();
@@ -1601,6 +1690,12 @@ mod tests {
         let npm_after = fs::read_to_string(&npmrc_path).unwrap();
         assert!(npm_after.contains("_authToken=secret"));
         assert!(!npm_after.contains("cache="));
+
+        let go_after = fs::read_to_string(&go_env_path).unwrap();
+        assert!(go_after.contains("# keep go comment"));
+        assert!(go_after.contains("GOPROXY=direct"));
+        assert!(!go_after.contains("GOCACHE="));
+        assert!(!go_after.contains("GOMODCACHE="));
     }
 
     #[test]

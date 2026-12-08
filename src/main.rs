@@ -706,7 +706,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         }
                         if report.needs_shell_init_refresh {
                             println!(
-                                "note: env-based caches (`sccache`/`go`) activate in new shells via `eval \"$(caisson shell-init zsh)\"` (or `caisson cache env zsh`)."
+                                "note: env-based caches (`sccache` / `pnpm` 11+) activate in new shells via `eval \"$(caisson shell-init zsh)\"` (or `caisson cache env zsh`)."
                             );
                         }
                     }

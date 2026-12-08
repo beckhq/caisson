@@ -117,7 +117,25 @@ Even on a fast SSD, macOS `syspolicyd` / XProtect can stall the **first executio
 
 ---
 
-### 5. Verify on Your Own Mac in 2 Seconds (`caisson bench`)
+### 5. Real-World Production Field Data: ~40% SSD CoW Savings & -92% Spotlight CPU
+
+Beyond controlled lab benchmarks, a week of real production agent & Chromium workloads across 3 Apple Silicon Macs (85+ parallel worktrees, 5 Chromium checkouts, **13.2 million files/inodes** shielded off `/`) confirmed both the SSD efficiency and sustained daemon relief:
+
+| Production Mac | Workload on Caisson | Logical (`du`) | Physical (APFS) | SSD Space Saved |
+| :--- | :--- | ---: | ---: | ---: |
+| **Mac Studio (64 GB, Caisson-native)** | 3 Chromium trees + 20 worktrees + caches | 230.0 GiB | **105.1 GiB** | **124.9 GiB (54.3%)** |
+| **MacBook Pro (M4 Pro, 48 GB)** | Chromium tree + 65 worktrees + caches | 157.0 GiB | **97.8 GiB** | **59.2 GiB (37.7%)** |
+| **Constrained 228 GB Mac + External SSD** | Release builds + Chromium roll + caches | 199.0 GiB | **151.5 GiB** | **47.5 GiB (23.9%)** |
+| **3-Mac Production Total** | **13.2M files shielded off `/`** | **586.0 GiB** | **354.4 GiB** | **231.6 GiB (39.5%)** |
+
+On the constrained 228 GB Mac over a **single continuous 22-day boot** (zero reboots, comparing the 8.6 days after enabling Caisson against the prior 13.8 days):
+- **Spotlight (`mds_stores`):** `15.90 -> 1.22 min/day` (**-92.3%**)
+- **`fseventsd`:** `9.76 -> 4.70 min/day` (**-51.9%**, RSS steady at `12 MB`)
+- **`syspolicyd`:** `14.54 -> 7.77 min/day` (**-46.6%**)
+
+---
+
+### 6. Verify on Your Own Mac in 2 Seconds (`caisson bench`)
 
 Every install includes a zero-`sudo`, self-cleaning APFS & exec micro-benchmark so you can measure real speedup on your own internal or external SSD:
 

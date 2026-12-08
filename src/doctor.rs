@@ -404,6 +404,10 @@ pub fn run_doctor(registry_path: &Path, config: &CaissonConfig) -> Result<Doctor
         warnings.push(cache_warning);
     }
 
+    if let Some(clone_warning) = detect_orphaned_code_sign_clones() {
+        warnings.push(clone_warning);
+    }
+
     if let Some(ref daemon_ver) = daemon_binary_version {
         let cli_ver = env!("CARGO_PKG_VERSION");
         if daemon_ver != cli_ver {
@@ -626,6 +630,28 @@ pub fn detect_unshielded_t3_worktrees(
         return None;
     }
 
+    if let Some(degraded_vol) = caisson_volumes.iter().find(|v| {
+        let mp = Path::new(&v.mount_point);
+        v.shields.mounted
+            && !v.shields.all_healthy
+            && mp.exists()
+            && same_volume(&resolved, mp).unwrap_or(false)
+    }) {
+        return Some(DoctorWarning {
+            code: "UNSHIELDED_T3_WORKTREES".to_string(),
+            severity: "info".to_string(),
+            message: format!(
+                "T3 Code worktrees directory ({}) resides on Caisson volume '{}' whose shields are degraded",
+                t3_dir.display(),
+                degraded_vol.name
+            ),
+            remediation: format!(
+                "Re-apply shields with `sudo caisson vol shield {}`.",
+                degraded_vol.name
+            ),
+        });
+    }
+
     let on_root = same_volume(&resolved, Path::new("/")).unwrap_or(false);
     let vol_desc = if on_root {
         "the unshielded root volume /"
@@ -680,6 +706,95 @@ fn check_unshielded_package_caches(
             unshielded.join(", ")
         ),
         remediation: "Run `caisson cache setup` to redirect concurrency-safe caches onto your Caisson volume (zero sudo; works with terminals and GUI/agent apps).".to_string(),
+    })
+}
+
+/// Detect stale (>24h) Chromium/Electron `*.code_sign_clone` bundles orphaned under the current
+/// user's Darwin `/var/folders/<xx>/<yy>/X/` directory (e.g. left behind after killed test runs).
+fn detect_orphaned_code_sign_clones() -> Option<DoctorWarning> {
+    let tmpdir = std::env::var_os("TMPDIR")?;
+    let x_dir = Path::new(&tmpdir).parent()?.join("X");
+    detect_orphaned_code_sign_clones_in(
+        &x_dir,
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(24 * 3600),
+    )
+}
+
+fn detect_orphaned_code_sign_clones_in(
+    x_dir: &Path,
+    now: std::time::SystemTime,
+    min_age: std::time::Duration,
+) -> Option<DoctorWarning> {
+    let entries = fs::read_dir(x_dir).ok()?;
+    let mut stale_count: usize = 0;
+    let mut stale_bytes: u64 = 0;
+    let mut bundles: Vec<String> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".code_sign_clone") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(sub_entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        let mut bundle_stale = 0usize;
+        for sub in sub_entries.flatten() {
+            let sub_path = sub.path();
+            let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+                continue;
+            }
+            let age = sub_meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .unwrap_or_default();
+            if age >= min_age {
+                bundle_stale += 1;
+                stale_count += 1;
+                if let Some(sz) = crate::cache::dir_size_bytes(&sub_path) {
+                    stale_bytes = stale_bytes.saturating_add(sz);
+                }
+            }
+        }
+        if bundle_stale > 0 {
+            bundles.push(format!("{name} ({bundle_stale})"));
+        }
+    }
+
+    // Only alert when multiple stale clones accumulate (>= 3) so a single active/recent browser
+    // never triggers noise.
+    if stale_count < 3 {
+        return None;
+    }
+
+    bundles.sort();
+    Some(DoctorWarning {
+        code: "ORPHANED_CODE_SIGN_CLONES".to_string(),
+        severity: "info".to_string(),
+        message: format!(
+            "Found {} stale (>24h) browser code_sign_clone dir(s) (~{}) under {}: {}",
+            stale_count,
+            crate::units::format_bytes(stale_bytes),
+            x_dir.display(),
+            bundles.join(", ")
+        ),
+        remediation: format!(
+            "When the browser is not running, remove stale entries older than 24h under `{}` (`find '{}' -maxdepth 2 -mindepth 2 -mtime +1`) to reclaim SSD space.",
+            x_dir.display(),
+            x_dir.display()
+        ),
     })
 }
 
@@ -898,7 +1013,8 @@ mod tests {
         };
         assert!(detect_unshielded_t3_worktrees(dir.path(), &[fake_vol]).is_none());
 
-        // An unhealthy Caisson volume must NOT suppress the warning.
+        // An unhealthy Caisson volume must NOT suppress the warning, and must report degraded shields
+        // rather than claiming the volume is unmanaged.
         let mut degraded_shields = inspect_shields(&custom);
         degraded_shields.mounted = true;
         degraded_shields.all_healthy = false;
@@ -907,6 +1023,54 @@ mod tests {
             mount_point: custom.display().to_string(),
             shields: degraded_shields,
         };
-        assert!(detect_unshielded_t3_worktrees(dir.path(), &[bad_vol]).is_some());
+        let deg_finding = detect_unshielded_t3_worktrees(dir.path(), &[bad_vol]).unwrap();
+        assert!(deg_finding.message.contains("shields are degraded"));
+        assert!(deg_finding
+            .remediation
+            .contains("sudo caisson vol shield caisson"));
+    }
+
+    #[test]
+    fn detects_orphaned_code_sign_clones_above_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let x_dir = dir.path().join("X");
+        let bundle = x_dir.join("com.example.Browser.code_sign_clone");
+        fs::create_dir_all(&bundle).unwrap();
+
+        // Fewer than 3 stale entries -> no warning.
+        for i in 0..2 {
+            let p = bundle.join(format!("code_sign_clone.{i}"));
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("bin"), vec![0u8; 4096]).unwrap();
+        }
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(48 * 3600);
+        assert!(detect_orphaned_code_sign_clones_in(
+            &x_dir,
+            future,
+            std::time::Duration::from_secs(24 * 3600)
+        )
+        .is_none());
+
+        // 3 stale entries -> emits ORPHANED_CODE_SIGN_CLONES.
+        let p3 = bundle.join("code_sign_clone.2");
+        fs::create_dir_all(&p3).unwrap();
+        fs::write(p3.join("bin"), vec![0u8; 4096]).unwrap();
+        let warn = detect_orphaned_code_sign_clones_in(
+            &x_dir,
+            future,
+            std::time::Duration::from_secs(24 * 3600),
+        )
+        .unwrap();
+        assert_eq!(warn.code, "ORPHANED_CODE_SIGN_CLONES");
+        assert!(warn.message.contains("3 stale"));
+        assert!(warn.message.contains("com.example.Browser.code_sign_clone"));
+
+        // Fresh entries (0s old) must not trigger.
+        assert!(detect_orphaned_code_sign_clones_in(
+            &x_dir,
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(24 * 3600)
+        )
+        .is_none());
     }
 }
