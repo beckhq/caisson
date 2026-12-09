@@ -40,6 +40,39 @@ pub struct ShieldStatus {
     pub all_healthy: bool,
 }
 
+impl ShieldStatus {
+    /// Return the names of shields that are currently failing on this volume.
+    pub fn failed_shields(&self) -> Vec<&'static str> {
+        let mut failed = Vec::new();
+        if !self.metadata_never_index {
+            failed.push("metadata_never_index");
+        }
+        if !(self.fseventsd_no_log || self.fseventsd_no_log_unverified) {
+            failed.push("fseventsd_no_log");
+        }
+        if !self.trashes_blocked {
+            failed.push("trashes_blocked");
+        }
+        if !self.noatime {
+            failed.push("noatime");
+        }
+        if !self.spotlight_disabled {
+            failed.push("spotlight_disabled");
+        }
+        if !self.tm_excluded {
+            failed.push("tm_excluded");
+        }
+        failed
+    }
+
+    /// True when one or more failing shields are macOS TCC-protected (Full Disk Access).
+    pub fn likely_needs_fda(&self) -> bool {
+        !self.trashes_blocked
+            || !self.tm_excluded
+            || !(self.fseventsd_no_log || self.fseventsd_no_log_unverified)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ShieldOptions {
     pub nobrowse: bool,
@@ -96,7 +129,7 @@ pub fn apply_shields(mount_point: &Path, opts: &ShieldOptions) -> Result<ShieldA
         steps.push(ShieldStepResult {
             step: "block_trashes".to_string(),
             command: Some(format!(
-                "rmdir {} && touch {} && chmod 0444 {}",
+                "remove empty {} dir tree && touch {} && chmod 0444 {}",
                 trashes.display(),
                 trashes.display(),
                 trashes.display()

@@ -404,6 +404,10 @@ pub fn run_doctor(registry_path: &Path, config: &CaissonConfig) -> Result<Doctor
         warnings.push(cache_warning);
     }
 
+    if let Some(ml_warning) = check_unshielded_ml_model_caches(&caisson_volumes) {
+        warnings.push(ml_warning);
+    }
+
     if let Some(clone_warning) = detect_orphaned_code_sign_clones() {
         warnings.push(clone_warning);
     }
@@ -692,7 +696,12 @@ fn check_unshielded_package_caches(
     let unshielded: Vec<String> = report
         .tools
         .iter()
-        .filter(|t| t.detected && !t.active_on_caisson && !t.legacy_paths_on_root.is_empty())
+        .filter(|t| {
+            t.category == crate::cache::CacheCategory::PackageBuild
+                && t.detected
+                && !t.active_on_caisson
+                && !t.legacy_paths_on_root.is_empty()
+        })
         .map(|t| t.id.clone())
         .collect();
     if unshielded.is_empty() {
@@ -706,6 +715,111 @@ fn check_unshielded_package_caches(
             unshielded.join(", ")
         ),
         remediation: "Run `caisson cache setup` to redirect concurrency-safe caches onto your Caisson volume (zero sudo; works with terminals and GUI/agent apps).".to_string(),
+    })
+}
+
+const UNSHIELDED_ML_MODEL_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Detect multi-GB local AI model caches (`~/.cache/huggingface`, `~/.ollama/models`,
+/// `~/.lmstudio/models`) residing on the unshielded startup volume `/` where Time Machine local
+/// snapshots can pin deleted checkpoints and Spotlight can churn on multi-GB shards.
+fn check_unshielded_ml_model_caches(
+    caisson_volumes: &[VolumeShieldAudit],
+) -> Option<DoctorWarning> {
+    let home = resolve_user_home();
+    let has_healthy_volume = caisson_volumes.iter().any(|v| v.shields.all_healthy);
+    detect_unshielded_ml_model_caches_in(
+        &home,
+        UNSHIELDED_ML_MODEL_WARN_BYTES,
+        has_healthy_volume,
+        true,
+    )
+}
+
+fn detect_unshielded_ml_model_caches_in(
+    home: &Path,
+    min_bytes: u64,
+    has_healthy_volume: bool,
+    require_startup_mount: bool,
+) -> Option<DoctorWarning> {
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("huggingface", ".cache/huggingface"),
+        ("ollama", ".ollama/models"),
+        ("lmstudio", ".lmstudio/models"),
+        ("lmstudio", ".cache/lm-studio/models"),
+    ];
+
+    let mut per_tool_bytes: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut seen_canonical: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    for (tool, rel) in CANDIDATES {
+        let path = home.join(rel);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let resolved = fs::canonicalize(&path).unwrap_or(path);
+        if !seen_canonical.insert(resolved.clone()) {
+            continue;
+        }
+        if require_startup_mount {
+            let on_startup = crate::apfs::statfs::statfs_path(&resolved)
+                .map(|st| crate::cache::is_startup_volume_mount(&st.mount_point))
+                .unwrap_or(false);
+            if !on_startup {
+                continue;
+            }
+        }
+        if let Some(sz) = crate::cache::dir_size_bytes(&resolved) {
+            if sz > 0 {
+                let entry = per_tool_bytes.entry(tool).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
+        }
+    }
+
+    let total_bytes: u64 = per_tool_bytes.values().copied().sum();
+    if total_bytes < min_bytes {
+        return None;
+    }
+
+    let summary: Vec<String> = per_tool_bytes
+        .iter()
+        .map(|(tool, bytes)| format!("{tool}: {}", crate::units::format_bytes(*bytes)))
+        .collect();
+
+    let mut steps: Vec<&str> = Vec::new();
+    if !has_healthy_volume {
+        steps.push("run `caisson setup` to create a shielded `/Volumes/caisson` volume");
+    }
+    if per_tool_bytes.contains_key("huggingface") {
+        steps.push("run `caisson cache setup huggingface` (`HF_HOME`)");
+    }
+    if per_tool_bytes.contains_key("ollama") {
+        steps.push(
+            "run `caisson cache setup ollama` for CLI or symlink `~/.ollama/models` for Ollama.app",
+        );
+    }
+    if per_tool_bytes.contains_key("lmstudio") {
+        steps.push(
+            "point LM Studio -> My Models -> Models Directory to `/Volumes/caisson/llm/models`",
+        );
+    }
+
+    Some(DoctorWarning {
+        code: "UNSHIELDED_ML_MODEL_CACHES".to_string(),
+        severity: "info".to_string(),
+        message: format!(
+            "Found {} of local AI model weights on unshielded startup volume / ({})",
+            crate::units::format_bytes(total_bytes),
+            summary.join(", ")
+        ),
+        remediation: format!(
+            "Move replaceable model caches onto a Time-Machine-excluded Caisson volume to avoid local-snapshot ghost storage and Spotlight churn: {} (see docs/LOCAL_AI.md).",
+            steps.join("; ")
+        ),
     })
 }
 
@@ -1072,5 +1186,60 @@ mod tests {
             std::time::Duration::from_secs(24 * 3600)
         )
         .is_none());
+    }
+
+    #[test]
+    fn detects_unshielded_ml_model_caches_above_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        // Empty home -> no warning.
+        assert!(detect_unshielded_ml_model_caches_in(home, 8192, true, false).is_none());
+
+        // Populate huggingface + lmstudio caches above small test threshold.
+        let hf_dir = home.join(".cache/huggingface/hub");
+        let lms_dir = home.join(".lmstudio/models/org");
+        fs::create_dir_all(&hf_dir).unwrap();
+        fs::create_dir_all(&lms_dir).unwrap();
+        fs::write(hf_dir.join("weights.safetensors"), vec![1u8; 16_384]).unwrap();
+        fs::write(lms_dir.join("model.gguf"), vec![2u8; 16_384]).unwrap();
+
+        // Below a high threshold -> no warning.
+        assert!(detect_unshielded_ml_model_caches_in(
+            home,
+            UNSHIELDED_ML_MODEL_WARN_BYTES,
+            true,
+            false
+        )
+        .is_none());
+
+        // Above threshold (with healthy volume) -> emits UNSHIELDED_ML_MODEL_CACHES.
+        let warn = detect_unshielded_ml_model_caches_in(home, 8192, true, false).unwrap();
+        assert_eq!(warn.code, "UNSHIELDED_ML_MODEL_CACHES");
+        assert!(
+            warn.message.contains("huggingface:"),
+            "msg: {}",
+            warn.message
+        );
+        assert!(warn.message.contains("lmstudio:"), "msg: {}", warn.message);
+        assert!(
+            warn.remediation.contains("caisson cache setup huggingface"),
+            "rem: {}",
+            warn.remediation
+        );
+        assert!(
+            warn.remediation.contains("LM Studio"),
+            "rem: {}",
+            warn.remediation
+        );
+        assert!(
+            !warn.remediation.contains("caisson setup"),
+            "should omit caisson setup when healthy volume already exists: {}",
+            warn.remediation
+        );
+
+        // Without a healthy volume -> includes `caisson setup` first step.
+        let warn_no_vol = detect_unshielded_ml_model_caches_in(home, 8192, false, false).unwrap();
+        assert!(warn_no_vol.remediation.contains("caisson setup"));
     }
 }

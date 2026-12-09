@@ -30,13 +30,15 @@ Even with worktrees on `/Volumes/caisson`, package managers still default to wri
 # Inspect detected tools, active cache paths, and legacy caches still on `/`
 caisson cache status
 
-# Interactive checkbox picker (or pass explicit tools: pnpm uv npm sccache go)
+# Interactive checkbox picker (or pass explicit tools: pnpm uv npm sccache go huggingface ollama)
 caisson cache setup
 ```
 
+*(Note: `--all` targets only tools currently detected on `PATH` or with existing cache dirs; pass tool names explicitly to pre-wire caches over SSH or before installing a toolchain.)*
+
 How Caisson wires caches cleanly for both terminals **and** GUI/agent hosts (T3 Code, Cursor, VS Code, Claude Code):
 - **Native-config-first (`pnpm`, `uv`, `npm`, `go`):** Writes `store-dir` in `~/Library/Preferences/pnpm/rc` (or `$XDG_CONFIG_HOME/pnpm/rc`), `cache-dir` in `~/.config/uv/uv.toml` (or `$XDG_CONFIG_HOME/uv/uv.toml`), `cache` in `~/.npmrc` (or `$NPM_CONFIG_USERCONFIG`), and `GOCACHE`/`GOMODCACHE` in `~/Library/Application Support/go/env` (or `$GOENV`), preserving comments/other keys, refusing symlinked dotfiles/parents, keeping `.npmrc` strictly `0600`, and skipping existing custom paths unless `--force` is passed. Because these are native tool configs, GUI apps and non-interactive agent subprocesses inherit them automatically without relying on `~/.zshrc`. *(Note: native configs persist across disconnects, so keep them on your internal `/Volumes/caisson` volume or run `caisson cache reset` before unplugging an external SSD.)*
-- **Mount-guarded shell exports (`sccache`, plus `pnpm` 11+ fallback):** `caisson shell-init zsh` (or `bash`/`fish`) wraps `SCCACHE_DIR` (and `PNPM_STORE_DIR` / `GOMODCACHE` / `GOCACHE`) inside a `[ -f /Volumes/<vol>/.caisson-volume.json ] && [ -d <target> ]` guard so unmounted external SSDs and stale directories fall back safely.
+- **Mount-guarded shell exports (`sccache`, `huggingface`, `ollama`, plus `pnpm` 11+ fallback):** `caisson shell-init zsh` (or `bash`/`fish`) wraps `SCCACHE_DIR`, `HF_HOME`, and `OLLAMA_MODELS` (plus `PNPM_STORE_DIR` / `GOMODCACHE` / `GOCACHE`) inside a `[ -f /Volumes/<vol>/.caisson-volume.json ] && [ -d <target> ]` guard so unmounted external SSDs and stale directories fall back safely. For local AI tools including **LM Studio**, **Ollama.app**, and **MLX**, see [`docs/LOCAL_AI.md`](./LOCAL_AI.md).
 - **Why `CARGO_TARGET_DIR` is NOT shared globally:** Parallel Rust agents lock and thrash a shared global `target/` directory across branches. Keep per-worktree `target/` on `/Volumes/caisson` and use `sccache` for safe cross-worktree Rust compilation caching.
 - **Reversible anytime:** `caisson cache reset --all` removes only the exact paths Caisson recorded in `~/.config/caisson/config.toml` and leaves your own settings untouched.
 
@@ -79,8 +81,9 @@ Two macOS Sequoia / macOS 26 privacy toggles dramatically improve developer work
    - Exempts locally compiled unsigned binaries from Gatekeeper/`syspolicyd` first-exec scans (~95 to 150 ms per fresh binary -> ~2 ms).
    - `caisson doctor` and `caisson setup` run a live 2-binary probe and alert you automatically if your terminal or agent host is stalling.
 2. **Full Disk Access** (`System Settings -> Privacy & Security -> Full Disk Access`):
-   - Required by macOS TCC for `tmutil addexclusion -v` and modifying `.Trashes` / `.fseventsd` metadata from an interactive terminal.
-   - If you run `caisson setup` or `sudo caisson vol shield` without FDA, Caisson still completes `noatime` and ownership safely and prints a warning pointing to this setting.
+   - Required by macOS TCC for `tmutil addexclusion -v` and modifying `.Trashes` / `.fseventsd` metadata from an interactive terminal (even under `sudo`).
+   - If you run `caisson init` or `sudo caisson vol shield` without FDA, Caisson still completes `noatime` and ownership safely and prints a warning summary pointing to this setting.
+   - After enabling Full Disk Access, **quit and reopen your terminal**, then run `sudo caisson vol shield <name>`. You never need to manually run `sudo rm -rf /Volumes/caisson/.Trashes` (Caisson safely clears empty `.Trashes/<uid>` subdirectories automatically once FDA is enabled).
 
 ---
 

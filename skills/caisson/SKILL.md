@@ -1,6 +1,6 @@
 ---
 name: caisson
-description: Use Caisson on macOS when creating/managing git worktrees (`caisson wt add/rm/ls`), hydrating fresh worktrees via APFS Copy-on-Write (`caisson wt hydrate`), redirecting package/build caches (`caisson cache setup` for pnpm/uv/npm/sccache/go), auditing macOS daemon/storage overhead (`caisson doctor`), or migrating repositories onto `/Volumes/caisson`. Let the host manage worktrees when it owns them (T3 Code `workspaceStrategy`, Claude Code worktree isolation, or IDE worktree managers).
+description: Use Caisson on macOS when creating/managing git worktrees (`caisson wt add/rm/ls`), hydrating fresh worktrees via APFS Copy-on-Write (`caisson wt hydrate`), redirecting package/build/ML caches (`caisson cache setup` for pnpm/uv/npm/sccache/go/huggingface/ollama), auditing macOS daemon/storage/ML-model overhead (`caisson doctor`), cloning large local AI models via 0-byte CoW (`caisson clone`), or migrating repositories onto `/Volumes/caisson`. Let the host manage worktrees when it owns them (T3 Code `workspaceStrategy`, Claude Code worktree isolation, or IDE worktree managers).
 ---
 
 # Caisson (macOS APFS Worktrees & CoW Hydration)
@@ -44,7 +44,8 @@ Handle each state explicitly:
 - **`caisson` not installed:** Fall back to standard `git worktree`.
 - **Not initialized (`tier1_root_exists: false` and no `caisson` volume registered):** Do not run `sudo caisson init` yourself. Fall back to standard `git worktree` and tell the user they can run `sudo caisson init` once.
 - **Registered but unmounted (`mounted: false`, e.g. after a reboot without the LaunchDaemon):** Tell the user to mount it (`sudo caisson mount-all` or `diskutil mount caisson`), or fall back to standard `git worktree` if immediate progress is required.
-- **Ready (`tier1_root_exists: true`):** Use `caisson wt` below.
+- **Mounted with degraded shields (`shields.all_healthy: false`, e.g. `trashes_blocked: false` or `tm_excluded: false`):** This is almost always macOS TCC blocking `.Trashes` and `tmutil` because `sudo caisson init` ran from a terminal without Full Disk Access. **Never** tell the user to run `sudo rm -rf /Volumes/caisson/.Trashes` (it will also fail with `Operation not permitted`, and Caisson already removes empty `.Trashes/<uid>` subdirectories automatically). Tell the user to enable **System Settings -> Privacy & Security -> Full Disk Access** for their terminal, quit and reopen the terminal, and re-run `sudo caisson vol shield <name>`.
+- **Ready (`tier1_root_exists: true` and `shields.all_healthy: true`):** Use `caisson wt` below.
 
 ## Outside-the-Project Working Directory Gotcha
 
@@ -79,7 +80,7 @@ caisson wt rm <slug-or-branch> --force --json
 # Preview inactive worktrees eligible for cleanup (dry-run by default)
 caisson wt prune --inactive 7d --json
 
-# Inspect or redirect shared package/build caches (pnpm, uv, npm, sccache, go) onto Caisson (zero sudo)
+# Inspect or redirect shared package/build/ML caches (pnpm, uv, npm, sccache, go, huggingface, ollama) onto Caisson (zero sudo)
 caisson cache status --json
 caisson cache setup --dry-run --json
 
@@ -93,7 +94,8 @@ caisson status --breakdown --json
 Caisson never requires moving `~/workspace` or `~/code`. Guide users progressively based on their actual setup:
 
 1. **Swim (worktrees only, zero repo moves):** Keep repos where they are; create/hydrate worktrees on `/Volumes/caisson`. Run `caisson wt seed --json` from a clean, hydrated worktree so CoW hydration stays warm even if all feature worktrees are pruned.
-2. **Snorkel (shared caches, zero repo moves):** If `caisson doctor --json` reports `UNSHIELDED_PACKAGE_CACHES`, suggest `caisson cache setup` (zero `sudo`). It redirects concurrency-safe caches (`pnpm`, `uv`, `npm`, `go` via native tool configs so both terminals and GUI/agent hosts inherit them; `sccache` via mount-guarded `shell-init` exports). Never share `CARGO_TARGET_DIR` globally across parallel Rust agents. Note that native configs persist when a removable SSD is unplugged, so prefer internal `/Volumes/caisson` or run `caisson cache reset` before disconnecting an external drive.
+2. **Snorkel (shared caches, zero repo moves):** If `caisson doctor --json` reports `UNSHIELDED_PACKAGE_CACHES` or `UNSHIELDED_ML_MODEL_CACHES`, suggest `caisson cache setup` (zero `sudo`). It redirects concurrency-safe caches (`pnpm`, `uv`, `npm`, `go` via native tool configs so both terminals and GUI/agent hosts inherit them; `sccache`, `huggingface` (`HF_HOME`), and CLI `ollama` (`OLLAMA_MODELS`) via mount-guarded `shell-init` exports). Note that `--all` targets only tools currently detected on `PATH` or with existing legacy cache dirs; pass explicit tool names (e.g. `caisson cache setup --yes pnpm npm uv go sccache huggingface`) when pre-wiring over SSH or before toolchains are installed. Never share `CARGO_TARGET_DIR` globally across parallel Rust agents. Note that native configs persist when a removable SSD is unplugged, so prefer internal `/Volumes/caisson` or run `caisson cache reset` before disconnecting an external drive.
+   - **Local AI / MLX pattern:** Keep small, irreplaceable artifacts (`scripts/`, `configs/`, `datasets/`, LoRA adapters) on Macintosh HD so Time Machine backs them up, while placing `HF_HOME`, Ollama/LM Studio models, fused weights, and temporary BF16 checkpoints on `/Volumes/caisson` (avoiding Time Machine local-snapshot ghost storage and Spotlight storms). For `Ollama.app` (which ignores `~/.zshrc`) or LM Studio GUI setup, point users to `docs/LOCAL_AI.md`. Use `caisson clone <src> <dst>` on `/Volumes/caisson` for instant 0-byte model variants when testing `chat_template` or `config.json` tweaks.
 3. **Dive (optional repo relocation behind symlinks):** When a user asks to move a workspace or heavy repo onto `/Volumes/caisson`, follow this **4-gate reversible playbook**:
    - **Gate 1 (Read-only audit & approval before copying):**
      - Run `caisson doctor --json`, `caisson status --json`, `git worktree list`, and `du -sh` (per top-level repo if the user asked about a whole `~/workspace` folder). Default to moving the 1-2 heaviest actively-built repos individually behind symlinks rather than blindly relocating unrelated projects.

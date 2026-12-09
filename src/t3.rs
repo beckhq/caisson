@@ -132,6 +132,39 @@ fn verify_safe_t3_settings_path(home: &Path) -> Result<PathBuf> {
     Ok(cur)
 }
 
+/// Build a clear error message when no mounted, healthy Caisson volume is available for `t3 setup`.
+fn format_no_healthy_volume_error(registered: &[crate::apfs::volume::VolumeStatusEntry]) -> String {
+    let degraded: Vec<_> = registered
+        .iter()
+        .filter(|v| v.mounted && !v.shields.all_healthy)
+        .collect();
+    if let Some(vol) = degraded.first() {
+        let failed = vol.shields.failed_shields();
+        let failed_desc = if failed.is_empty() {
+            "unknown shields".to_string()
+        } else {
+            failed.join(", ")
+        };
+        if vol.shields.likely_needs_fda() {
+            return format!(
+                "Mounted Caisson volume '{}' ({}) has degraded shields ({failed_desc}). This is usually macOS TCC blocking `.Trashes` or `tmutil`: enable Full Disk Access for your terminal in System Settings -> Privacy & Security -> Full Disk Access, restart the terminal, then run `sudo caisson vol shield {}`.",
+                vol.name, vol.mount_point, vol.name
+            );
+        }
+        return format!(
+            "Mounted Caisson volume '{}' ({}) has degraded shields ({failed_desc}). Run `sudo caisson vol shield {}` to re-apply shields.",
+            vol.name, vol.mount_point, vol.name
+        );
+    }
+    if let Some(unmounted) = registered.iter().find(|v| !v.mounted) {
+        return format!(
+            "Registered Caisson volume '{}' ({}) is currently unmounted. Run `sudo caisson mount-all` (or `diskutil mount {}`) first.",
+            unmounted.name, unmounted.mount_point, unmounted.name
+        );
+    }
+    "No mounted, healthy Caisson APFS volume found. Run `sudo caisson init` (or `sudo caisson vol create <name> --on /Volumes/<ssd>`) first.".to_string()
+}
+
 /// Guided, zero-sudo setup that previews or updates T3 Code's `worktreesDirectory` in
 /// `~/.t3/userdata/settings.json` with an automatic backup, concurrent-edit guard, and atomic write.
 pub fn run_t3_setup(
@@ -172,9 +205,9 @@ pub fn run_t3_setup(
             .map(|v| v.mount_point.as_str())
             .collect();
         if healthy_mounts.is_empty() {
-            return Err(CaissonError::Message(
-                "No mounted, healthy Caisson APFS volume found. Run `sudo caisson init` (or `sudo caisson vol create <name> --on /Volumes/<ssd>`) first.".to_string(),
-            ));
+            return Err(CaissonError::Message(format_no_healthy_volume_error(
+                &registered,
+            )));
         }
         let chosen = recommend_t3_worktrees_path(&healthy_mounts);
         if let Some(vol) = registered
@@ -428,5 +461,54 @@ mod tests {
         )
         .unwrap();
         assert!(!repeat.changed);
+    }
+
+    #[test]
+    fn no_healthy_volume_error_explains_degraded_shields_and_fda() {
+        use crate::apfs::shield::ShieldStatus;
+        use crate::apfs::volume::VolumeStatusEntry;
+        use crate::registry::VolumeTier;
+
+        let degraded = vec![VolumeStatusEntry {
+            name: "caisson".to_string(),
+            uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+            tier: VolumeTier::Tier1,
+            container: "disk3".to_string(),
+            device_identifier: Some("disk3s7".to_string()),
+            mount_point: "/Volumes/caisson".to_string(),
+            mounted: true,
+            used_bytes: 0,
+            quota_bytes: Some(1_000_000_000_000),
+            available_bytes: Some(1_000_000_000_000),
+            case_sensitive: false,
+            nobrowse: false,
+            shields: ShieldStatus {
+                mount_point: "/Volumes/caisson".to_string(),
+                mounted: true,
+                metadata_never_index: true,
+                fseventsd_no_log: true,
+                fseventsd_no_log_unverified: false,
+                trashes_blocked: false,
+                noatime: true,
+                nobrowse: false,
+                spotlight_disabled: true,
+                tm_excluded: false,
+                all_healthy: false,
+            },
+            breakdown: None,
+        }];
+
+        let msg = format_no_healthy_volume_error(&degraded);
+        assert!(msg.contains("degraded shields"), "msg: {msg}");
+        assert!(msg.contains("trashes_blocked"), "msg: {msg}");
+        assert!(msg.contains("tm_excluded"), "msg: {msg}");
+        assert!(msg.contains("Full Disk Access"), "msg: {msg}");
+        assert!(
+            msg.contains("sudo caisson vol shield caisson"),
+            "msg: {msg}"
+        );
+
+        let empty_msg = format_no_healthy_volume_error(&[]);
+        assert!(empty_msg.contains("sudo caisson init"), "msg: {empty_msg}");
     }
 }

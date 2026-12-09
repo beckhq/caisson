@@ -63,6 +63,36 @@ fn print_shield_steps(steps: &[ShieldStepResult], indent: &str) {
     }
 }
 
+fn print_shield_warning_summary(steps: &[ShieldStepResult], target: &str) {
+    let warnings: Vec<&ShieldStepResult> = steps.iter().filter(|s| s.status == "warning").collect();
+    if warnings.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = warnings.iter().map(|s| s.step.as_str()).collect();
+    let needs_fda = warnings.iter().any(|s| {
+        s.detail
+            .as_deref()
+            .map(|d| d.contains("Full Disk Access") || d.contains("TCC"))
+            .unwrap_or(false)
+    });
+    println!(
+        "\nWARNING: {} shield step(s) degraded ({}).",
+        warnings.len(),
+        names.join(", ")
+    );
+    if needs_fda {
+        println!(
+            "  1. Enable Full Disk Access for your terminal in System Settings -> Privacy & Security -> Full Disk Access."
+        );
+        println!("  2. Quit and reopen your terminal.");
+        println!(
+            "  3. Re-run `sudo caisson vol shield {target}` (no manual `rm -rf .Trashes` needed)."
+        );
+    } else {
+        println!("  Re-run `sudo caisson vol shield {target}` after resolving the warning above.");
+    }
+}
+
 fn print_volume_breakdown(breakdown: &VolumeBreakdown, indent: &str, show_sizes: bool) {
     if breakdown.buckets.is_empty() {
         return;
@@ -223,6 +253,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 println!("  shields ({} steps):", report.shield_report.steps.len());
                 print_shield_steps(&report.shield_report.steps, "    ");
                 if !dry_run {
+                    print_shield_warning_summary(&report.shield_report.steps, &report.name);
                     let home = resolve_user_home();
                     if !no_agents {
                         let mut cfg = CaissonConfig::load_from(&config_path)?;
@@ -298,6 +329,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     println!("  shields ({} steps):", report.shield_report.steps.len());
                     print_shield_steps(&report.shield_report.steps, "    ");
                     if !dry_run {
+                        print_shield_warning_summary(&report.shield_report.steps, &report.name);
                         let home = resolve_user_home();
                         if is_t3_installed(&home) {
                             println!(
@@ -439,6 +471,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                     let prefix = if report.dry_run { "[dry-run] " } else { "" };
                     println!("{prefix}Shielded {}:", report.mount_point);
                     print_shield_steps(&report.steps, "  ");
+                    if !report.dry_run {
+                        print_shield_warning_summary(&report.steps, &target);
+                    }
                 }
             }
 
@@ -565,7 +600,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                             }
                         );
                         println!(
-                            "{:<10} {:<10} {:<12} {:<14} {:<12} LEGACY ON /",
+                            "{:<12} {:<10} {:<12} {:<14} {:<12} LEGACY ON /",
                             "TOOL", "DETECTED", "STATE", "MECHANISM", "CAISSON"
                         );
                         for t in &report.tools {
@@ -598,7 +633,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                                 t.legacy_paths_on_root.join(", ")
                             };
                             println!(
-                                "{:<10} {:<10} {:<12} {:<14} {:<12} {}",
+                                "{:<12} {:<10} {:<12} {:<14} {:<12} {}",
                                 t.id, t.detected, state, mech, caisson_sz, legacy_col
                             );
                         }
@@ -681,7 +716,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                         print_json(&report)?;
                     } else if report.entries.is_empty() {
                         println!(
-                            "No supported cache tools selected or detected (pass explicit tool IDs: pnpm, uv, npm, sccache, go)."
+                            "No supported cache tools selected or detected (pass explicit tool IDs: {}).",
+                            caisson::cache::known_cache_tool_ids().join(", ")
                         );
                     } else {
                         let prefix = if report.dry_run { "[dry-run] " } else { "" };
@@ -698,7 +734,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                                     e.status, e.id, e.target_path
                                 );
                             }
-                            if e.status == "skipped" {
+                            if e.status == "skipped" || e.id == "ollama" {
                                 if let Some(ref d) = e.detail {
                                     println!("      {d}");
                                 }
@@ -706,7 +742,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         }
                         if report.needs_shell_init_refresh {
                             println!(
-                                "note: env-based caches (`sccache` / `pnpm` 11+) activate in new shells via `eval \"$(caisson shell-init zsh)\"` (or `caisson cache env zsh`)."
+                                "note: env-based caches (`sccache` / `huggingface` / `ollama` / `pnpm` 11+) activate in new shells via `eval \"$(caisson shell-init zsh)\"` (or `caisson cache env zsh`)."
                             );
                         }
                     }

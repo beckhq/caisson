@@ -112,7 +112,7 @@ pub enum Commands {
         breakdown: bool,
     },
 
-    /// Manage shared concurrency-safe package & build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) on Caisson.
+    /// Manage shared concurrency-safe package, build, and local AI model caches (`pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`) on Caisson.
     Cache {
         #[command(subcommand)]
         action: CacheCommands,
@@ -454,9 +454,9 @@ pub enum CacheCommands {
         fast: bool,
     },
 
-    /// Redirect concurrency-safe package/build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) onto a Caisson volume (zero sudo).
+    /// Redirect concurrency-safe package, build, and local AI caches (`pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`) onto a Caisson volume (zero sudo).
     Setup {
-        /// Specific tool IDs to configure (e.g. `pnpm`, `uv`, `npm`, `sccache`, `go`).
+        /// Specific tool IDs to configure (e.g. `pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`; `--all` configures only detected tools).
         tools: Vec<String>,
 
         /// Configure all detected tools without prompting.

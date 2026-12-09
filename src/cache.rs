@@ -20,12 +20,21 @@ pub enum CacheMechanism {
     ShellEnv,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheCategory {
+    PackageBuild,
+    MlModel,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CacheToolSpec {
     id: &'static str,
     display_name: &'static str,
+    category: CacheCategory,
     mechanism: CacheMechanism,
     subdir: &'static str,
+    detect_bins: &'static [&'static str],
     env_vars: &'static [&'static str],
     legacy_rels: &'static [&'static str],
     note: &'static str,
@@ -35,8 +44,10 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "pnpm",
         display_name: "pnpm store",
+        category: CacheCategory::PackageBuild,
         mechanism: CacheMechanism::NativeConfig,
         subdir: "pnpm",
+        detect_bins: &["pnpm"],
         env_vars: &["PNPM_STORE_DIR"],
         legacy_rels: &["Library/pnpm/store", ".local/share/pnpm/store"],
         note: "Writes `store-dir` in pnpm global rc (works in terminals and GUI/agent apps; persistent across disconnects)",
@@ -44,8 +55,10 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "uv",
         display_name: "uv Python cache",
+        category: CacheCategory::PackageBuild,
         mechanism: CacheMechanism::NativeConfig,
         subdir: "uv",
+        detect_bins: &["uv"],
         env_vars: &["UV_CACHE_DIR"],
         legacy_rels: &[".cache/uv"],
         note: "Writes `cache-dir` in uv.toml (works in terminals and GUI/agent apps; persistent across disconnects)",
@@ -53,8 +66,10 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "npm",
         display_name: "npm cache",
+        category: CacheCategory::PackageBuild,
         mechanism: CacheMechanism::NativeConfig,
         subdir: "npm",
+        detect_bins: &["npm"],
         env_vars: &["NPM_CONFIG_CACHE"],
         legacy_rels: &[".npm"],
         note: "Writes `cache` in user npmrc (works in terminals and GUI/agent apps; persistent across disconnects)",
@@ -62,8 +77,10 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "sccache",
         display_name: "sccache compiler cache",
+        category: CacheCategory::PackageBuild,
         mechanism: CacheMechanism::ShellEnv,
         subdir: "sccache",
+        detect_bins: &["sccache"],
         env_vars: &["SCCACHE_DIR"],
         legacy_rels: &["Library/Caches/Mozilla.sccache", ".cache/sccache"],
         note: "Exported via `caisson shell-init` as SCCACHE_DIR (guarded by volume mount check)",
@@ -71,11 +88,35 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
     CacheToolSpec {
         id: "go",
         display_name: "Go build & module cache",
+        category: CacheCategory::PackageBuild,
         mechanism: CacheMechanism::NativeConfig,
         subdir: "go",
+        detect_bins: &["go"],
         env_vars: &["GOMODCACHE", "GOCACHE"],
         legacy_rels: &["go/pkg/mod", "Library/Caches/go-build"],
         note: "Writes GOCACHE and GOMODCACHE in Go env config (works in terminals and GUI/agent apps; persistent across disconnects)",
+    },
+    CacheToolSpec {
+        id: "huggingface",
+        display_name: "HuggingFace Hub / MLX cache",
+        category: CacheCategory::MlModel,
+        mechanism: CacheMechanism::ShellEnv,
+        subdir: "huggingface",
+        detect_bins: &["hf", "huggingface-cli", "mlx_lm"],
+        env_vars: &["HF_HOME"],
+        legacy_rels: &[".cache/huggingface"],
+        note: "Exported via `caisson shell-init` as HF_HOME (guarded by volume mount check; covers mlx_lm, transformers, and hf CLI)",
+    },
+    CacheToolSpec {
+        id: "ollama",
+        display_name: "Ollama model store",
+        category: CacheCategory::MlModel,
+        mechanism: CacheMechanism::ShellEnv,
+        subdir: "ollama",
+        detect_bins: &["ollama"],
+        env_vars: &["OLLAMA_MODELS"],
+        legacy_rels: &[".ollama/models"],
+        note: "Exported via `caisson shell-init` as OLLAMA_MODELS for CLI sessions (Ollama.app ignores shell profiles; see docs/LOCAL_AI.md for symlink or launchctl setup)",
     },
 ];
 
@@ -83,6 +124,7 @@ const KNOWN_CACHE_TOOLS: &[CacheToolSpec] = &[
 pub struct CacheToolStatus {
     pub id: String,
     pub display_name: String,
+    pub category: CacheCategory,
     pub mechanism: CacheMechanism,
     pub detected: bool,
     pub configured: bool,
@@ -132,7 +174,10 @@ pub fn known_cache_tool_ids() -> Vec<&'static str> {
 }
 
 fn find_tool(id: &str) -> Option<&'static CacheToolSpec> {
-    let norm = id.trim().to_ascii_lowercase();
+    let norm = match id.trim().to_ascii_lowercase().as_str() {
+        "hf" => "huggingface".to_string(),
+        other => other.to_string(),
+    };
     KNOWN_CACHE_TOOLS.iter().find(|t| t.id == norm)
 }
 
@@ -328,7 +373,7 @@ fn binary_on_path(bin: &str) -> bool {
 }
 
 fn detect_tool(home: &Path, spec: &CacheToolSpec, check_path: bool, env: &CachePathEnv) -> bool {
-    if check_path && binary_on_path(spec.id) {
+    if check_path && spec.detect_bins.iter().any(|bin| binary_on_path(bin)) {
         return true;
     }
     if let Some(cfg_path) = config_file_for_with_env(home, spec.id, env) {
@@ -579,6 +624,7 @@ pub fn inspect_caches_with_env(
         tools.push(CacheToolStatus {
             id: spec.id.to_string(),
             display_name: spec.display_name.to_string(),
+            category: spec.category,
             mechanism: spec.mechanism,
             detected,
             configured,
@@ -1408,7 +1454,9 @@ pub fn reset_caches_with_env(
                     )?;
                 }
             }
-            "sccache" if config.caches.enabled.iter().any(|e| e == spec.id) => {
+            _ if spec.mechanism == CacheMechanism::ShellEnv
+                && config.caches.enabled.iter().any(|e| e == spec.id) =>
+            {
                 needs_shell_init_refresh = true;
             }
             _ => {}
@@ -1507,6 +1555,8 @@ pub fn render_cache_env(config: &CaissonConfig, shell: ShellKind) -> String {
                 ("GOMODCACHE", base.join("pkg-mod")),
                 ("GOCACHE", base.join("build")),
             ],
+            "huggingface" => vec![("HF_HOME", base.clone())],
+            "ollama" => vec![("OLLAMA_MODELS", base.clone())],
             _ => continue,
         };
         blocks.push(EnvBlock {
@@ -1616,6 +1666,8 @@ mod tests {
                 "npm".to_string(),
                 "sccache".to_string(),
                 "go".to_string(),
+                "huggingface".to_string(),
+                "ollama".to_string(),
             ],
             false,
             false,
@@ -1625,7 +1677,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(rep.entries.len(), 5);
+        assert_eq!(rep.entries.len(), 7);
         assert!(rep.needs_shell_init_refresh);
         assert!(vol.join("caches/pnpm").is_dir());
         assert!(vol.join("caches/uv").is_dir());
@@ -1902,5 +1954,84 @@ mod tests {
 
         let fish = render_cache_env(&cfg, ShellKind::Fish);
         assert!(fish.contains("if test -f '/Volumes/caisson/.caisson-volume.json'; and test -d '/Volumes/caisson/caches/sccache'; and test (stat -f %d '/Volumes/caisson' 2>/dev/null) != (stat -f %d /Volumes 2>/dev/null)"));
+    }
+
+    #[test]
+    fn setup_and_reset_ml_model_caches_huggingface_alias_and_ollama() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let vol = dir.path().join("caisson-vol");
+        fs::create_dir_all(home.join(".cache/huggingface")).unwrap();
+        fs::create_dir_all(home.join(".ollama/models")).unwrap();
+        fs::create_dir_all(&vol).unwrap();
+        let env = CachePathEnv::isolated();
+
+        let mut cfg = CaissonConfig {
+            volume_root: Some(vol.display().to_string()),
+            ..Default::default()
+        };
+
+        // Detection works from legacy cache directories without binaries on PATH.
+        let status_before = inspect_caches_with_env(&home, &cfg, None, false, false, &env);
+        let hf = status_before
+            .tools
+            .iter()
+            .find(|t| t.id == "huggingface")
+            .unwrap();
+        let ollama = status_before
+            .tools
+            .iter()
+            .find(|t| t.id == "ollama")
+            .unwrap();
+        assert!(hf.detected);
+        assert_eq!(hf.category, CacheCategory::MlModel);
+        assert!(ollama.detected);
+        assert_eq!(ollama.category, CacheCategory::MlModel);
+
+        // Setup accepts `hf` alias and deduplicates against `huggingface`.
+        let rep = setup_caches_with_env(
+            &home,
+            &mut cfg,
+            None,
+            &[
+                "hf".to_string(),
+                "huggingface".to_string(),
+                "ollama".to_string(),
+            ],
+            false,
+            false,
+            false,
+            false,
+            &env,
+        )
+        .unwrap();
+        assert!(rep.needs_shell_init_refresh);
+        assert_eq!(rep.entries.len(), 2);
+        assert_eq!(rep.entries[0].id, "huggingface");
+        assert_eq!(rep.entries[1].id, "ollama");
+        assert!(vol.join("caches/huggingface").is_dir());
+        assert!(vol.join("caches/ollama").is_dir());
+
+        // Shell exports emit HF_HOME and OLLAMA_MODELS cleanly for zsh and fish.
+        let zsh = render_cache_env(&cfg, ShellKind::Zsh);
+        assert!(zsh.contains("export HF_HOME="));
+        assert!(zsh.contains("export OLLAMA_MODELS="));
+        let fish = render_cache_env(&cfg, ShellKind::Fish);
+        assert!(fish.contains("set -gx HF_HOME "));
+        assert!(fish.contains("set -gx OLLAMA_MODELS "));
+
+        // Reset clears both and signals shell-init refresh.
+        let reset = reset_caches_with_env(
+            &home,
+            &mut cfg,
+            None,
+            &["hf".to_string(), "ollama".to_string()],
+            false,
+            false,
+            &env,
+        )
+        .unwrap();
+        assert!(reset.needs_shell_init_refresh);
+        assert!(cfg.caches.enabled.is_empty());
     }
 }

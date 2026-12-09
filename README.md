@@ -1,13 +1,13 @@
 # Caisson
 
-**Daemon-shielded sibling APFS developer workspaces and instant Copy-on-Write git worktrees for macOS, written in Rust.**
+**Daemon-shielded sibling APFS workspaces, instant Copy-on-Write git worktrees, and snapshot-free local AI storage for macOS, written in Rust.**
 
 [![CI](https://github.com/beckhq/caisson/actions/workflows/ci.yml/badge.svg)](https://github.com/beckhq/caisson/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/beckhq/caisson?color=0d9488)](https://github.com/beckhq/caisson/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform: macOS APFS](https://img.shields.io/badge/platform-macOS%20APFS-black.svg)](#why-caisson)
 
-> **The native macOS APFS workspace engine, purpose-built for parallel AI coding agents and heavyweight builds.**
+> **The native macOS APFS workspace engine, purpose-built for parallel AI coding agents, heavyweight builds, and local AI / MLX workloads.**
 >
 > Born while building the [**Refactor**](https://refactorbrowser.com) browser at [BeckHQ](https://github.com/beckhq), where running dozens of parallel coding agents alongside multi-gigabyte Chromium builds pushed macOS Spotlight (`mds_stores`), `fseventsd`, Time Machine local snapshots, and `rm -rf` teardown storms past their breaking point.
 
@@ -233,7 +233,7 @@ caisson wt hydrate --json
 # Snapshot a clean hydrated worktree's deps + lockfiles into the warm CoW cache
 caisson wt seed
 
-# Redirect safe package & build caches (`pnpm`, `uv`, `npm`, `sccache`, `go`) onto Caisson (zero sudo)
+# Redirect safe package, build, and local AI caches (`pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`) onto Caisson (zero sudo)
 caisson cache status
 caisson cache setup
 
@@ -268,10 +268,33 @@ Everyone keeps their repos in a different place (`~/workspace`, `~/code`, `~/src
 | Depth | Setup | What moves onto `/Volumes/caisson` | Why it helps |
 | :--- | :--- | :--- | :--- |
 | **Swim** *(2 min)* | `caisson setup` | Worktrees (`worktrees/`, `t3-worktrees/`) + auto-seeded warm cache | Zero repo moves; instant CoW worktrees & `<1 ms` teardown |
-| **Snorkel** *(30 sec)* | `caisson cache setup` | Safe package/build stores (`pnpm`, `uv`, `npm`, `sccache`, `go`) | Native configs work in terminals + GUI/IDE agents; cold installs CoW straight from store |
+| **Snorkel** *(30 sec)* | `caisson cache setup` | Safe package/build & ML caches (`pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`) | Native configs work in terminals + GUI/IDE agents; cold installs CoW straight from store |
 | **Dive** *(optional)* | `ditto` + symlink + `git worktree repair` | Selected heavy repos (Chromium, big Rust/C++ monorepos) | Shields main checkout builds too; enables same-volume CoW directly from main |
 
 Read [`docs/BEST_PRACTICES.md`](./docs/BEST_PRACTICES.md) for the full **Swim, Snorkel, Dive** playbook, macOS privacy toggles (`Developer Tools` & `Full Disk Access`), and multi-Mac external SSD adoption.
+
+---
+
+## Local AI & MLX on Apple Silicon
+
+> *"Keep your 100 MB LoRA adapters in Time Machine; put your 200 GB of HuggingFace shards and temp BF16 checkpoints in a shielded, snapshot-free APFS Caisson."*
+
+You don't need `git worktree` to get massive value from Caisson. A single two-hour MLX fine-tuning session on 30B-class models easily generates **240+ GB of model and checkpoint churn** (~85 GB `HF_HOME` base weights, ~60 GB temporary BF16 merge before 4-bit quantization, ~100 GB of fused checkpoints). Putting replaceable model weights and scratch checkpoints on `/Volumes/caisson` gives Apple Silicon local-AI builders:
+
+- **Zero Time Machine local-snapshot "ghost storage" (`tm_excluded`):** Deleting a 60 GB temporary BF16 fuse frees 60 GB immediately instead of staying pinned in hourly macOS local snapshots (and stops Time Machine from backing up hundreds of GB of re-downloadable `.safetensors` / `.gguf` shards).
+- **Natural precious vs. disposable split:** Keep small, irreplaceable artifacts (`scripts/`, `configs/`, `datasets/`, ~100 MB LoRA adapters) on Macintosh HD in Time Machine; keep massive weights and checkpoints on `/Volumes/caisson`.
+- **Quiet SSD & memory bandwidth (`spotlight_disabled`, `fseventsd_no_log`, `noatime`):** No Spotlight indexing storms during multi-shard downloads and no access-time metadata write amplification during repeated `mmap` loads.
+- **Hard APFS quota & 0-byte model variants:** Hard volume quotas keep forgotten 60 GB checkpoints from starving macOS VM/swap, and `caisson clone <src> <dst>` creates instant 0-byte APFS CoW copies of 30-60 GB model directories for `chat_template` / `config.json` experiments.
+
+```bash
+# Redirect HuggingFace Hub / MLX (`HF_HOME`) onto /Volumes/caisson/caches/huggingface
+caisson cache setup huggingface
+
+# Audit unshielded local AI weights (>= 5 GiB on `/`) across HuggingFace, Ollama, and LM Studio
+caisson doctor
+```
+
+Read the step-by-step hobbyist & MLX guide in **[`docs/LOCAL_AI.md`](./docs/LOCAL_AI.md)** (covers **LM Studio**, **Ollama.app**, **MLX / HuggingFace**, and `caisson clone`).
 
 ---
 
@@ -368,8 +391,9 @@ caisson config set quotas.soft_disk_limit 400G
 | `caisson wt rm <target> [--force] [--sync]` | Instant `<1 ms` atomic rename to `.trash/` + async unlink |
 | `caisson wt prune [--inactive 7d] [--include-dirty] [--apply]` | Reclaim inactive worktrees safely (dry-run by default) |
 | `caisson gc` | Drain `.trash/` and reconcile orphaned git worktree metadata |
-| `caisson clone <src> <dst>` | Native Darwin `clonefile(2)` CoW clone (`CLONE_NOFOLLOW`) |
-| `caisson doctor` | Audit daemon CPU/RSS (`fseventsd` bloat), snapshots, swap, shields, daemon binary drift, and live `syspolicyd` exec tax |
+| `caisson cache status \| setup \| reset \| env` | Redirect safe package, build, and local AI caches (`pnpm`, `uv`, `npm`, `sccache`, `go`, `huggingface`, `ollama`) onto Caisson |
+| `caisson clone <src> <dst>` | Native Darwin `clonefile(2)` CoW clone (`CLONE_NOFOLLOW`; great for instant 0-byte model or build variants) |
+| `caisson doctor` | Audit daemon CPU/RSS (`fseventsd` bloat), snapshots, swap, shields, unshielded ML model caches (>= 5 GiB), daemon binary drift, and live `syspolicyd` exec tax |
 | `caisson watch --label <name> --out <jsonl> [--watch-pid <pid>]` | Passive build telemetry sampler (`JSONL` + `.summary.json`) |
 | `caisson status` / `caisson vol ls` | Inspect container capacity, volumes, shields, and daemon state |
 | `caisson config show \| get \| set` | View or live-edit soft quotas without `sudo` |
