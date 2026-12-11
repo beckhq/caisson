@@ -14,7 +14,8 @@ env:
 jobs:
   verify:
     name: Verify tag, formatting, Clippy, and tests
-    runs-on: macos-15
+    # Use macos-15-intel to avoid GitHub's congested macOS arm64 runner pool.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +49,7 @@ jobs:
   build-universal-macos:
     name: Build universal macOS binary
     needs: [verify]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 

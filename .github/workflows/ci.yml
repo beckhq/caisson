@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,7 +16,9 @@ env:
 jobs:
   macos-ci:
     name: macOS (fmt, clippy, test, hygiene)
-    runs-on: macos-15
+    # Use macos-15-intel to avoid GitHub's congested macOS arm64 runner pool
+    # (which frequently times out at 15m before runner acquisition).
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
