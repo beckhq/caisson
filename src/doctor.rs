@@ -408,6 +408,10 @@ pub fn run_doctor(registry_path: &Path, config: &CaissonConfig) -> Result<Doctor
         warnings.push(ml_warning);
     }
 
+    if let Some(unmanaged_warning) = detect_unmanaged_worktree_entries_in(&config.resolve_root()) {
+        warnings.push(unmanaged_warning);
+    }
+
     if let Some(clone_warning) = detect_orphaned_code_sign_clones() {
         warnings.push(clone_warning);
     }
@@ -820,6 +824,96 @@ fn detect_unshielded_ml_model_caches_in(
             "Move replaceable model caches onto a Time-Machine-excluded Caisson volume to avoid local-snapshot ghost storage and Spotlight churn: {} (see docs/LOCAL_AI.md).",
             steps.join("; ")
         ),
+    })
+}
+
+/// Detect non-worktree directories sitting under `<caisson_root>/worktrees/` (folders lacking a
+/// linked-worktree `.git` pointer file, or standalone full `.git/` clones). Caisson ignores these
+/// during quota counting and pruning, and `doctor` surfaces them for operator visibility.
+fn detect_unmanaged_worktree_entries_in(caisson_root: &Path) -> Option<DoctorWarning> {
+    let worktrees_base = caisson_root.join("worktrees");
+    let base_meta = fs::symlink_metadata(&worktrees_base).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+
+    let mut unmanaged: Vec<String> = Vec::new();
+    let entries = fs::read_dir(&worktrees_base).ok()?;
+    for top in entries.flatten() {
+        let top_name = top.file_name().to_string_lossy().into_owned();
+        if top_name.starts_with('.') {
+            continue;
+        }
+        let top_path = top.path();
+        let Ok(top_meta) = fs::symlink_metadata(&top_path) else {
+            continue;
+        };
+        if top_meta.file_type().is_symlink() || !top_meta.is_dir() {
+            continue;
+        }
+
+        if crate::worktree::git::has_dot_git_entry(&top_path) {
+            // Valid flat linked worktree -> managed; full `.git/` repo or symlinked `.git` -> unmanaged.
+            if !crate::worktree::git::is_linked_worktree_root(&top_path) {
+                unmanaged.push(top_name);
+            }
+            continue;
+        }
+
+        let Ok(children) = fs::read_dir(&top_path) else {
+            continue;
+        };
+        let mut has_linked_wt = false;
+        let mut stray_children: Vec<String> = Vec::new();
+        let mut has_any_entry = false;
+
+        for child in children.flatten() {
+            has_any_entry = true;
+            let child_name = child.file_name().to_string_lossy().into_owned();
+            if child_name.starts_with('.') {
+                continue;
+            }
+            let child_path = child.path();
+            let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                continue;
+            }
+            if crate::worktree::git::is_linked_worktree_root(&child_path) {
+                has_linked_wt = true;
+            } else {
+                stray_children.push(format!("{top_name}/{child_name}"));
+            }
+        }
+
+        if has_linked_wt {
+            unmanaged.extend(stray_children);
+        } else if has_any_entry {
+            // Non-empty top-level folder under `worktrees/` containing no linked worktrees at all.
+            unmanaged.push(top_name);
+        }
+    }
+
+    if unmanaged.is_empty() {
+        return None;
+    }
+    unmanaged.sort();
+    let total = unmanaged.len();
+    let preview = if total <= 5 {
+        unmanaged.join(", ")
+    } else {
+        format!("{} (+{} more)", unmanaged[..5].join(", "), total - 5)
+    };
+
+    Some(DoctorWarning {
+        code: "UNMANAGED_WORKTREE_ENTRIES".to_string(),
+        severity: "info".to_string(),
+        message: format!(
+            "Found {total} non-worktree folder(s) under {} ({preview})",
+            worktrees_base.display()
+        ),
+        remediation: "Caisson ignores folders without a linked-worktree `.git` file (they are excluded from quota counts and `wt prune`). Move them out of `worktrees/` if they are general directories or full clones.".to_string(),
     })
 }
 
@@ -1241,5 +1335,51 @@ mod tests {
         // Without a healthy volume -> includes `caisson setup` first step.
         let warn_no_vol = detect_unshielded_ml_model_caches_in(home, 8192, false, false).unwrap();
         assert!(warn_no_vol.remediation.contains("caisson setup"));
+    }
+
+    #[test]
+    fn detects_unmanaged_worktree_entries_without_flagging_flat_or_managed_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_base = dir.path().join("worktrees");
+
+        // 1. Valid flat worktree + valid 2-level worktree -> no warning.
+        let flat = wt_base.join("roll-m160");
+        fs::create_dir_all(flat.join("docs")).unwrap();
+        fs::write(
+            flat.join(".git"),
+            "gitdir: /tmp/repo/.git/worktrees/roll-m160\n",
+        )
+        .unwrap();
+
+        let nested = wt_base.join("myrepo-12345678/feat-a");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join(".git"),
+            "gitdir: /tmp/repo/.git/worktrees/feat-a\n",
+        )
+        .unwrap();
+
+        assert!(detect_unmanaged_worktree_entries_in(dir.path()).is_none());
+
+        // 2. Add a stray non-git folder inside repo bucket, a top-level stray dir, and a full `.git/` clone.
+        fs::create_dir_all(wt_base.join("myrepo-12345678/notes")).unwrap();
+        fs::create_dir_all(wt_base.join("scratch-dir/files")).unwrap();
+        fs::create_dir_all(wt_base.join("full-clone/.git")).unwrap();
+
+        let warn = detect_unmanaged_worktree_entries_in(dir.path()).unwrap();
+        assert_eq!(warn.code, "UNMANAGED_WORKTREE_ENTRIES");
+        assert!(warn.message.contains("full-clone"), "msg: {}", warn.message);
+        assert!(
+            warn.message.contains("myrepo-12345678/notes"),
+            "msg: {}",
+            warn.message
+        );
+        assert!(
+            warn.message.contains("scratch-dir"),
+            "msg: {}",
+            warn.message
+        );
+        assert!(!warn.message.contains("roll-m160"), "msg: {}", warn.message);
+        assert!(!warn.message.contains("feat-a"), "msg: {}", warn.message);
     }
 }

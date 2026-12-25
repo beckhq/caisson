@@ -551,9 +551,12 @@ fn count_two_level_worktrees(base: &Path) -> usize {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        // Count only actual git worktrees (carrying a `.git` file/dir) and skip hidden entries.
-        if p.join(".git").exists() {
-            count += 1;
+        // Count only actual linked git worktrees (carrying a regular `.git` gitdir file) and
+        // never descend into a top-level entry that has `.git` of its own.
+        if crate::worktree::git::has_dot_git_entry(&p) {
+            if crate::worktree::git::is_linked_worktree_root(&p) {
+                count += 1;
+            }
         } else if let Ok(sub_rd) = fs::read_dir(&p) {
             for sub in sub_rd.flatten() {
                 let sname = sub.file_name();
@@ -562,7 +565,10 @@ fn count_two_level_worktrees(base: &Path) -> usize {
                 }
                 let sp = sub.path();
                 if let Ok(sm) = fs::symlink_metadata(&sp) {
-                    if !sm.file_type().is_symlink() && sm.is_dir() && sp.join(".git").exists() {
+                    if !sm.file_type().is_symlink()
+                        && sm.is_dir()
+                        && crate::worktree::git::is_linked_worktree_root(&sp)
+                    {
                         count += 1;
                     }
                 }

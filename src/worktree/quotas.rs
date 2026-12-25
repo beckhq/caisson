@@ -10,7 +10,8 @@ use std::path::Path;
 pub struct QuotaSnapshot {
     pub repo_worktrees: usize,
     pub total_worktrees: usize,
-    pub reclaimable_worktrees: usize,
+    pub repo_reclaimable_worktrees: usize,
+    pub total_reclaimable_worktrees: usize,
     pub caisson_used_bytes: u64,
     pub host_available_bytes: u64,
 }
@@ -54,8 +55,12 @@ pub fn evaluate_add_quotas(
     force: bool,
 ) -> Result<QuotaCheckOutcome> {
     let mut warnings = Vec::new();
-    let suggested_command = format!(
+    let repo_suggested_command = format!(
         "caisson wt prune --inactive {} --apply",
+        config.prune.default_inactive
+    );
+    let global_suggested_command = format!(
+        "caisson wt prune --inactive {} --all --apply",
         config.prune.default_inactive
     );
 
@@ -80,8 +85,8 @@ pub fn evaluate_add_quotas(
                     message: msg,
                     current: format_bytes(snapshot.host_available_bytes),
                     limit: format_bytes(min_host_free),
-                    reclaimable_worktrees: snapshot.reclaimable_worktrees,
-                    suggested_command,
+                    reclaimable_worktrees: snapshot.total_reclaimable_worktrees,
+                    suggested_command: global_suggested_command,
                 }),
             });
         }
@@ -106,8 +111,8 @@ pub fn evaluate_add_quotas(
                         message: msg,
                         current: format_bytes(snapshot.caisson_used_bytes),
                         limit: format_bytes(soft_disk_limit),
-                        reclaimable_worktrees: snapshot.reclaimable_worktrees,
-                        suggested_command,
+                        reclaimable_worktrees: snapshot.total_reclaimable_worktrees,
+                        suggested_command: global_suggested_command,
                     }),
                 });
             }
@@ -139,8 +144,8 @@ pub fn evaluate_add_quotas(
                         message: msg,
                         current: snapshot.repo_worktrees.to_string(),
                         limit: max_per_repo.to_string(),
-                        reclaimable_worktrees: snapshot.reclaimable_worktrees,
-                        suggested_command,
+                        reclaimable_worktrees: snapshot.repo_reclaimable_worktrees,
+                        suggested_command: repo_suggested_command,
                     }),
                 });
             }
@@ -171,8 +176,8 @@ pub fn evaluate_add_quotas(
                         message: msg,
                         current: snapshot.total_worktrees.to_string(),
                         limit: max_total.to_string(),
-                        reclaimable_worktrees: snapshot.reclaimable_worktrees,
-                        suggested_command,
+                        reclaimable_worktrees: snapshot.total_reclaimable_worktrees,
+                        suggested_command: global_suggested_command,
                     }),
                 });
             }
@@ -200,7 +205,8 @@ mod tests {
         let warn_snap = QuotaSnapshot {
             repo_worktrees: 20,
             total_worktrees: 20,
-            reclaimable_worktrees: 3,
+            repo_reclaimable_worktrees: 3,
+            total_reclaimable_worktrees: 3,
             caisson_used_bytes: 10 * GIB,
             host_available_bytes: 200 * GIB,
         };
@@ -208,11 +214,12 @@ mod tests {
         assert_eq!(outcome.warnings.len(), 1);
         assert!(outcome.warnings[0].contains("max_worktrees_per_repo"));
 
-        // 100% per repo -> QuotaExceeded with reclaimable count + hint
+        // 100% per repo -> QuotaExceeded with per-repo reclaimable count + repo-scoped hint
         let block_snap = QuotaSnapshot {
             repo_worktrees: 25,
-            total_worktrees: 25,
-            reclaimable_worktrees: 7,
+            total_worktrees: 30,
+            repo_reclaimable_worktrees: 7,
+            total_reclaimable_worktrees: 12,
             caisson_used_bytes: 10 * GIB,
             host_available_bytes: 200 * GIB,
         };
@@ -224,6 +231,28 @@ mod tests {
                 assert_eq!(rule, "max_worktrees_per_repo");
                 assert_eq!(violation.reclaimable_worktrees, 7);
                 assert!(violation.suggested_command.contains("caisson wt prune"));
+                assert!(!violation.suggested_command.contains("--all"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // 100% global total -> QuotaExceeded with global reclaimable count + `--all` hint
+        let global_block = QuotaSnapshot {
+            repo_worktrees: 5,
+            total_worktrees: 50,
+            repo_reclaimable_worktrees: 0,
+            total_reclaimable_worktrees: 16,
+            caisson_used_bytes: 10 * GIB,
+            host_available_bytes: 200 * GIB,
+        };
+        let global_err = evaluate_add_quotas(&cfg, &global_block, false).unwrap_err();
+        match global_err {
+            CaissonError::QuotaExceeded {
+                rule, violation, ..
+            } => {
+                assert_eq!(rule, "max_worktrees_total");
+                assert_eq!(violation.reclaimable_worktrees, 16);
+                assert!(violation.suggested_command.contains("--all"));
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -240,27 +269,31 @@ mod tests {
         let low_free = QuotaSnapshot {
             repo_worktrees: 1,
             total_worktrees: 1,
-            reclaimable_worktrees: 0,
+            repo_reclaimable_worktrees: 0,
+            total_reclaimable_worktrees: 0,
             caisson_used_bytes: 10 * GIB,
             host_available_bytes: 20 * GIB, // < 50G
         };
         let err = evaluate_add_quotas(&cfg, &low_free, false).unwrap_err();
         assert!(matches!(
             err,
-            CaissonError::QuotaExceeded { ref rule, .. } if rule == "min_host_free"
+            CaissonError::QuotaExceeded { ref rule, ref violation, .. }
+                if rule == "min_host_free" && violation.suggested_command.contains("--all")
         ));
 
         let over_soft = QuotaSnapshot {
             repo_worktrees: 1,
             total_worktrees: 1,
-            reclaimable_worktrees: 2,
+            repo_reclaimable_worktrees: 1,
+            total_reclaimable_worktrees: 2,
             caisson_used_bytes: 260 * GIB, // > 250G
             host_available_bytes: 200 * GIB,
         };
         let err = evaluate_add_quotas(&cfg, &over_soft, false).unwrap_err();
         assert!(matches!(
             err,
-            CaissonError::QuotaExceeded { ref rule, .. } if rule == "soft_disk_limit"
+            CaissonError::QuotaExceeded { ref rule, ref violation, .. }
+                if rule == "soft_disk_limit" && violation.suggested_command.contains("--all")
         ));
     }
 }

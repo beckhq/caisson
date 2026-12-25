@@ -1510,3 +1510,233 @@ fn v021_stale_donor_detection_donor_ranking_and_seed_guard() {
     assert!(hyd2_json["cow_clones"][0].get("donor_stale").is_none());
     assert!(wt2.join("node_modules/jsdom/index.js").is_file());
 }
+
+#[test]
+fn v031_flat_worktrees_non_git_folders_real_orphans_and_global_quota_hint() {
+    let sandbox = tempdir().unwrap();
+    let repo_a = sandbox.path().join("repo-a");
+    let repo_b = sandbox.path().join("repo-b");
+    let repo_c = sandbox.path().join("repo-c");
+    let caisson_root = sandbox.path().join("caisson-root");
+    let config_path = sandbox.path().join("config.toml");
+    fs::create_dir_all(caisson_root.join("worktrees")).unwrap();
+    fs::write(
+        &config_path,
+        "[quotas]\nmax_worktrees_per_repo = 25\nmax_worktrees_total = 4\nsoft_disk_limit = \"250G\"\nmin_host_free = \"0\"\n[prune]\ndefault_inactive = \"0s\"\n",
+    )
+    .unwrap();
+
+    // Initialize Repo A with many tracked subdirectories (reproduces the flat-worktree bug where
+    // Caisson previously treated every subfolder as an orphaned prunable worktree).
+    init_sample_repo(&repo_a);
+    for sub in ["docs", "scripts", "lab", "release", "web", "chromium"] {
+        fs::create_dir_all(repo_a.join(sub)).unwrap();
+        fs::write(repo_a.join(sub).join("README.md"), format!("{sub}\n")).unwrap();
+    }
+    run_git(&repo_a, &["add", "."]);
+    run_git(&repo_a, &["commit", "-m", "add project subdirectories"]);
+
+    init_sample_repo(&repo_b);
+    init_sample_repo(&repo_c);
+
+    // 1. Create 2 flat worktrees directly under `<caisson_root>/worktrees/<name>` using plain `git worktree add`.
+    let flat_1 = caisson_root.join("worktrees/roll-a");
+    let flat_2 = caisson_root.join("worktrees/roll-b");
+    run_git(
+        &repo_a,
+        &["worktree", "add", "-b", "roll-a", flat_1.to_str().unwrap()],
+    );
+    run_git(
+        &repo_a,
+        &["worktree", "add", "-b", "roll-b", flat_2.to_str().unwrap()],
+    );
+
+    // 2. Create 1 normal 2-level Caisson worktree for Repo A and 1 for Repo B.
+    let add_a = run_caisson(
+        &repo_a,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/normal", "--json"],
+    );
+    assert!(
+        add_a.status.success(),
+        "wt add repo_a failed: {}",
+        String::from_utf8_lossy(&add_a.stderr)
+    );
+    let add_a_json: Value = serde_json::from_slice(&add_a.stdout).unwrap();
+    let repo_a_id = add_a_json["repo_id"].as_str().unwrap().to_string();
+
+    let add_b = run_caisson(
+        &repo_b,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/orphan-me", "--json"],
+    );
+    assert!(
+        add_b.status.success(),
+        "wt add repo_b failed: {}",
+        String::from_utf8_lossy(&add_b.stderr)
+    );
+    let add_b_json: Value = serde_json::from_slice(&add_b.stdout).unwrap();
+    let orphan_path = PathBuf::from(add_b_json["path"].as_str().unwrap());
+
+    // Delete Repo B so its worktree becomes a genuine orphan whose main repo is gone.
+    fs::remove_dir_all(&repo_b).unwrap();
+
+    // 3. Plant stray non-git folders and a standalone `.git/` full clone under `worktrees/`.
+    let stray_top = caisson_root.join("worktrees/random-notes/sub");
+    let stray_in_bucket = caisson_root
+        .join("worktrees")
+        .join(&repo_a_id)
+        .join("not-a-wt");
+    let full_clone = caisson_root.join("worktrees/full-clone");
+    fs::create_dir_all(&stray_top).unwrap();
+    fs::create_dir_all(&stray_in_bucket).unwrap();
+    fs::create_dir_all(full_clone.join(".git")).unwrap();
+
+    // 4. `wt ls --all --json` MUST see exactly 4 real worktrees (2 flat + 1 normal + 1 real orphan),
+    //    NOT the 12+ tracked subfolders inside flat_1/flat_2 and NOT the stray non-git folders.
+    let ls_all = run_caisson(
+        &repo_a,
+        &caisson_root,
+        &config_path,
+        &["wt", "ls", "--all", "--json"],
+    );
+    assert!(ls_all.status.success());
+    let all_entries: Vec<Value> = serde_json::from_slice(&ls_all.stdout).unwrap();
+    assert_eq!(
+        all_entries.len(),
+        4,
+        "expected exactly 4 real worktrees, got: {all_entries:#?}"
+    );
+    let roll_a_entry = all_entries.iter().find(|e| e["slug"] == "roll-a").unwrap();
+    assert_eq!(roll_a_entry["orphaned"], false);
+    assert_eq!(roll_a_entry["repo_id"], repo_a_id);
+    assert!(roll_a_entry["main_repo_root"].is_string());
+
+    let orphan_entry = all_entries
+        .iter()
+        .find(|e| e["slug"] == "feat-orphan-me")
+        .unwrap();
+    assert_eq!(orphan_entry["orphaned"], true);
+    assert_eq!(orphan_entry["inspection_failed"], true);
+
+    // 5. `wt ls --json` inside Repo A sees all 3 of Repo A's worktrees (both flat + normal).
+    let ls_a = run_caisson(
+        &repo_a,
+        &caisson_root,
+        &config_path,
+        &["wt", "ls", "--json"],
+    );
+    assert!(ls_a.status.success());
+    let a_entries: Vec<Value> = serde_json::from_slice(&ls_a.stdout).unwrap();
+    assert_eq!(a_entries.len(), 3);
+
+    // 6. Global quota (`max_worktrees_total = 4`) blocks Repo C (which has 0 worktrees of its own)
+    //    and suggests `caisson wt prune ... --all --apply` matching the global reclaimable count.
+    let blocked_c = run_caisson(
+        &repo_c,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/c1", "--json"],
+    );
+    assert!(!blocked_c.status.success());
+    let blocked_json: Value = serde_json::from_slice(&blocked_c.stdout).unwrap();
+    assert_eq!(
+        blocked_json["quota_violation"]["rule"],
+        "max_worktrees_total"
+    );
+    assert_eq!(blocked_json["quota_violation"]["current"], "4");
+    assert_eq!(blocked_json["quota_violation"]["limit"], "4");
+    let suggested = blocked_json["quota_violation"]["suggested_command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        suggested.contains("--all"),
+        "global quota must suggest `--all`, got: {suggested}"
+    );
+    assert_eq!(
+        blocked_json["quota_violation"]["reclaimable_worktrees"],
+        3,
+        "3 clean active-repo worktrees are reclaimable (real orphan is protected by inspection_failed)"
+    );
+
+    // 7. `wt rm` on a tracked subfolder inside a flat worktree MUST fail even with `--force`.
+    let rm_sub = run_caisson(
+        &repo_a,
+        &caisson_root,
+        &config_path,
+        &["wt", "rm", flat_1.join("docs").to_str().unwrap(), "--force"],
+    );
+    assert!(!rm_sub.status.success());
+    assert!(flat_1.join("docs/README.md").is_file());
+
+    // 8. Make both flat worktrees dirty so `wt prune --all --apply` must leave them AND all their
+    //    subfolders completely untouched, while pruning only the clean normal worktree and keeping
+    //    the real orphan protected until `--include-dirty --include-unpushed` is passed.
+    fs::write(flat_1.join("docs/README.md"), "dirty-a\n").unwrap();
+    fs::write(flat_2.join("lab/README.md"), "dirty-b\n").unwrap();
+
+    let prune_default = run_caisson(
+        &repo_c,
+        &caisson_root,
+        &config_path,
+        &[
+            "wt",
+            "prune",
+            "--inactive",
+            "0s",
+            "--all",
+            "--apply",
+            "--sync",
+            "--json",
+        ],
+    );
+    assert!(
+        prune_default.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&prune_default.stderr)
+    );
+    let prune_json: Value = serde_json::from_slice(&prune_default.stdout).unwrap();
+    assert_eq!(prune_json["pruned"].as_array().unwrap().len(), 1);
+    assert_eq!(prune_json["pruned"][0]["slug"], "feat-normal");
+    // All subfolders inside flat worktrees and all stray non-git folders MUST remain untouched!
+    for sub in ["docs", "scripts", "lab", "release", "web", "chromium"] {
+        assert!(flat_1.join(sub).join("README.md").is_file());
+        assert!(flat_2.join(sub).join("README.md").is_file());
+    }
+    assert!(stray_top.is_dir());
+    assert!(stray_in_bucket.is_dir());
+    assert!(full_clone.join(".git").is_dir());
+    assert!(orphan_path.is_dir(), "real orphan protected by default");
+
+    // 9. Now Repo C can add a worktree cleanly (3 total < limit 4, proving subfolders don't count).
+    let add_c = run_caisson(
+        &repo_c,
+        &caisson_root,
+        &config_path,
+        &["wt", "add", "feat/c1", "--json"],
+    );
+    assert!(
+        add_c.status.success(),
+        "Repo C wt add should succeed once total < 4: {}",
+        String::from_utf8_lossy(&add_c.stderr)
+    );
+
+    // 10. Real orphan CAN be cleaned up explicitly via `wt rm --force` without touching stray dirs.
+    let rm_orphan = run_caisson(
+        &repo_c,
+        &caisson_root,
+        &config_path,
+        &["wt", "rm", "feat-orphan-me", "--force", "--sync", "--json"],
+    );
+    assert!(
+        rm_orphan.status.success(),
+        "wt rm --force on real orphan failed: {}",
+        String::from_utf8_lossy(&rm_orphan.stderr)
+    );
+    assert!(!orphan_path.exists());
+    assert!(stray_top.is_dir());
+    assert!(stray_in_bucket.is_dir());
+    assert!(full_clone.join(".git").is_dir());
+}

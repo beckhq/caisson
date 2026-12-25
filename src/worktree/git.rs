@@ -86,6 +86,83 @@ pub fn worktree_toplevel(start_dir: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&path).unwrap_or(path))
 }
 
+/// Compute the deterministic `<repo-name>-<8hex>` repo identifier for a primary repository root.
+pub fn repo_id_for_root(main_repo_root: &Path) -> String {
+    let canonical =
+        fs::canonicalize(main_repo_root).unwrap_or_else(|_| main_repo_root.to_path_buf());
+    let raw_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let repo_name = sanitize_slug(raw_name)
+        .unwrap_or_else(|_| "repo".to_string())
+        .to_ascii_lowercase();
+    format!("{repo_name}-{}", short_path_hash(&canonical))
+}
+
+/// Return true if `path/.git` exists (any entry type, without following symlinks).
+pub fn has_dot_git_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
+/// If `wt_path/.git` is a regular (non-symlink) linked-worktree pointer file (`gitdir: ...`),
+/// resolve and return the referenced admin directory path (canonicalized when it exists).
+/// Returns `None` for missing `.git`, symlinked `.git`, full `.git/` directories, or invalid files.
+pub fn read_worktree_gitdir(wt_path: &Path) -> Option<PathBuf> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_GITFILE_BYTES: u64 = 64 * 1024;
+    let dot_git = wt_path.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+
+    let c_path = CString::new(dot_git.as_os_str().as_bytes()).ok()?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_size as u64) > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let mut content = String::new();
+    fs::File::from(fd)
+        .take(MAX_GITFILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    if (content.len() as u64) > MAX_GITFILE_BYTES {
+        return None;
+    }
+
+    let gitdir_raw = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(gitdir_raw);
+    let resolved = if p.is_absolute() { p } else { wt_path.join(p) };
+    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
+/// Return true if `path` is the root of a linked git worktree (carries its own regular `.git`
+/// pointer file starting with `gitdir:`).
+pub fn is_linked_worktree_root(path: &Path) -> bool {
+    read_worktree_gitdir(path).is_some()
+}
+
 /// Discover the primary git repository root and stable `repo_id` from any path inside the repo
 /// (works identically from the main checkout or any linked worktree).
 pub fn discover_repo(start_dir: &Path) -> Result<GitRepoContext> {
@@ -123,7 +200,7 @@ pub fn discover_repo(start_dir: &Path) -> Result<GitRepoContext> {
     let repo_name = sanitize_slug(raw_name)
         .unwrap_or_else(|_| "repo".to_string())
         .to_ascii_lowercase();
-    let repo_id = format!("{repo_name}-{}", short_path_hash(&main_repo_root));
+    let repo_id = repo_id_for_root(&main_repo_root);
 
     Ok(GitRepoContext {
         main_repo_root,
@@ -241,16 +318,17 @@ pub fn prune_git_worktrees(repo_root: &Path) -> Result<()> {
 }
 
 /// Resolve the `.git/worktrees/<name>` admin directory for a linked worktree by reading `<wt>/.git`.
+/// Rejects symlinked `.git` entries.
 pub fn resolve_worktree_admin_dir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
-    if dot_git.is_dir() {
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
         return Some(dot_git);
     }
-    let content = fs::read_to_string(&dot_git).ok()?;
-    let gitdir_raw = content.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let p = PathBuf::from(gitdir_raw);
-    let resolved = if p.is_absolute() { p } else { wt_path.join(p) };
-    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+    read_worktree_gitdir(wt_path)
 }
 
 /// Given a linked worktree path, recover the owning main repository root path (if accessible).
@@ -271,7 +349,11 @@ pub fn owner_repo_root_from_worktree(wt_path: &Path) -> Option<PathBuf> {
 /// Read the currently checked-out branch name (or detached HEAD short SHA) for a worktree.
 /// Fast path reads `<admin_dir>/HEAD` directly for symbolic branches without spawning git;
 /// detached HEADs fall through to `git rev-parse --short HEAD` to preserve Git's abbreviation.
+/// Refuses to walk upward to a parent directory's `.git` when `wt_path/.git` is absent.
 pub fn worktree_current_branch(wt_path: &Path) -> Option<String> {
+    if !has_dot_git_entry(wt_path) {
+        return None;
+    }
     if let Some(admin) = resolve_worktree_admin_dir(wt_path) {
         if let Ok(head) = fs::read_to_string(admin.join("HEAD")) {
             let trimmed = head.trim();
@@ -295,6 +377,7 @@ pub fn worktree_current_branch(wt_path: &Path) -> Option<String> {
 
 /// Detect whether a worktree has uncommitted changes (`dirty`), unpushed commits (`unpushed`),
 /// or failed git inspection (`inspection_failed`, treated as protected unless overridden).
+/// Never allows `git` to walk upward into a parent directory's `.git`.
 pub fn inspect_worktree_git_state(
     wt_path: &Path,
     main_repo_root: Option<&Path>,
@@ -306,6 +389,40 @@ pub fn inspect_worktree_git_state(
             inspection_failed: true,
             inspection_error: Some("worktree path does not exist".to_string()),
         };
+    }
+
+    if !has_dot_git_entry(wt_path) {
+        return WorktreeGitState {
+            dirty: false,
+            unpushed: false,
+            inspection_failed: true,
+            inspection_error: Some("path does not have its own .git entry".to_string()),
+        };
+    }
+
+    let canonical_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    match worktree_toplevel(&canonical_wt) {
+        Ok(top) if top == canonical_wt => {}
+        Ok(top) => {
+            return WorktreeGitState {
+                dirty: false,
+                unpushed: false,
+                inspection_failed: true,
+                inspection_error: Some(format!(
+                    "git toplevel '{}' does not match '{}'",
+                    top.display(),
+                    canonical_wt.display()
+                )),
+            };
+        }
+        Err(e) => {
+            return WorktreeGitState {
+                dirty: false,
+                unpushed: false,
+                inspection_failed: true,
+                inspection_error: Some(format!("git rev-parse --show-toplevel failed: {e}")),
+            };
+        }
     }
 
     let dirty = match run_git(wt_path, &["status", "--porcelain"]) {

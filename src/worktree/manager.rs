@@ -6,9 +6,10 @@ use crate::error::{CaissonError, Result};
 use crate::units::{format_age, parse_duration};
 use crate::worktree::activity::{compute_last_activity, inactive_duration};
 use crate::worktree::git::{
-    add_git_worktree, discover_repo, inspect_worktree_git_state, list_git_worktrees,
-    owner_repo_root_from_worktree, prune_git_worktrees, sanitize_slug, worktree_current_branch,
-    worktree_toplevel, GitRepoContext,
+    add_git_worktree, discover_repo, has_dot_git_entry, inspect_worktree_git_state,
+    is_linked_worktree_root, list_git_worktrees, owner_repo_root_from_worktree,
+    prune_git_worktrees, read_worktree_gitdir, repo_id_for_root, sanitize_slug,
+    worktree_current_branch, worktree_toplevel, GitRepoContext,
 };
 use crate::worktree::quotas::{evaluate_add_quotas, measure_root_usage, QuotaSnapshot};
 use crate::worktree::trash::{
@@ -224,9 +225,16 @@ fn ensure_caisson_root_ready(caisson_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Shared containment validation & atomic trashing routine used by BOTH `wt rm` and `wt prune`.
-/// Rejects symlinks at every managed component (`worktrees/`, `<repo-id>/`, `<slug>/`) and
-/// verifies canonical containment inside `<caisson_root>/worktrees/`.
+/// Shared containment & worktree-identity validation + atomic trashing routine used by BOTH
+/// `wt rm` and `wt prune` (enforced unconditionally, even when `--force` or `--include-dirty` is set).
+///
+/// Safety invariants:
+/// 1. Rejects symlinks at every managed component (`worktrees/`, parent, `<wt>/`, `<wt>/.git`).
+/// 2. Enforces canonical containment inside `<caisson_root>/worktrees/` at depth 1 (flat worktree)
+///    or depth 2 (`<repo-id>/<slug>` where `<repo-id>` itself has NO `.git` entry).
+/// 3. Requires `<wt>/.git` to be a regular linked-worktree pointer file (`gitdir: ...`).
+/// 4. Requires `git rev-parse --show-toplevel` to equal `<wt>`, unless `<wt>/.git`'s `gitdir:`
+///    target genuinely no longer exists on disk (a verified orphaned worktree).
 fn validate_and_trash_managed_worktree(
     caisson_root: &Path,
     wt_path: &Path,
@@ -249,32 +257,80 @@ fn validate_and_trash_managed_worktree(
         )));
     }
 
-    let repo_dir = wt_path.parent().ok_or_else(|| {
+    let parent_dir = wt_path.parent().ok_or_else(|| {
         CaissonError::Message(format!(
             "invalid managed worktree path: {}",
             wt_path.display()
         ))
     })?;
-    let repo_meta = fs::symlink_metadata(repo_dir)?;
-    if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+    let parent_meta = fs::symlink_metadata(parent_dir)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
         return Err(CaissonError::Message(format!(
-            "refusing to remove worktree under symlinked repository directory: {}",
-            repo_dir.display()
+            "refusing to remove worktree under symlinked directory: {}",
+            parent_dir.display()
         )));
     }
 
     let canonical_base = fs::canonicalize(&worktrees_base)?;
-    let canonical_repo = fs::canonicalize(repo_dir)?;
+    let canonical_parent = fs::canonicalize(parent_dir)?;
     let canonical_wt = fs::canonicalize(wt_path)?;
 
-    if canonical_repo.parent() != Some(canonical_base.as_path())
-        || canonical_wt.parent() != Some(canonical_repo.as_path())
-        || !canonical_wt.starts_with(&canonical_base)
+    if !canonical_wt.starts_with(&canonical_base)
+        || canonical_wt.parent() != Some(canonical_parent.as_path())
     {
         return Err(CaissonError::Message(format!(
             "refusing to remove path outside Caisson worktrees root: {}",
             canonical_wt.display()
         )));
+    }
+
+    let is_depth_one = canonical_parent == canonical_base;
+    let is_depth_two = canonical_parent.parent() == Some(canonical_base.as_path());
+    if !is_depth_one && !is_depth_two {
+        return Err(CaissonError::Message(format!(
+            "refusing to remove nested path inside Caisson worktrees root: {}",
+            canonical_wt.display()
+        )));
+    }
+
+    // Never delete anything inside a parent directory that is itself a git repository/worktree.
+    if is_depth_two && has_dot_git_entry(&canonical_parent) {
+        return Err(CaissonError::Message(format!(
+            "refusing to remove '{}': parent '{}' is itself a git worktree or repository",
+            canonical_wt.display(),
+            canonical_parent.display()
+        )));
+    }
+
+    // Target must have its own regular `.git` linked-worktree pointer file (`gitdir: ...`).
+    let Some(gitdir) = read_worktree_gitdir(&canonical_wt) else {
+        return Err(CaissonError::Message(format!(
+            "refusing to remove '{}': not a linked git worktree root (missing regular `.git` gitdir file)",
+            canonical_wt.display()
+        )));
+    };
+
+    // Final git toplevel check: `git rev-parse --show-toplevel` must equal `canonical_wt`.
+    // Only permit a failed `rev-parse` when the linked `gitdir:` target genuinely does not exist
+    // (a real orphaned worktree whose main repository was deleted).
+    match worktree_toplevel(&canonical_wt) {
+        Ok(toplevel) => {
+            if toplevel != canonical_wt {
+                return Err(CaissonError::Message(format!(
+                    "refusing to remove '{}': git worktree toplevel is '{}' (not its own worktree root)",
+                    canonical_wt.display(),
+                    toplevel.display()
+                )));
+            }
+        }
+        Err(err) => {
+            if gitdir.exists() {
+                return Err(CaissonError::Message(format!(
+                    "refusing to remove '{}': could not verify git worktree toplevel ({err})",
+                    canonical_wt.display()
+                )));
+            }
+        }
     }
 
     trash_worktree(caisson_root, &canonical_wt, sync)
@@ -306,6 +362,55 @@ pub fn scan_managed_worktrees(
     )
 }
 
+fn build_worktree_entry(
+    repo_id: String,
+    slug: String,
+    wt_path: &Path,
+    owner_root: Option<PathBuf>,
+    now: SystemTime,
+    opts: ScanOptions,
+) -> WorktreeEntry {
+    let orphaned = owner_root.as_ref().map(|r| !r.exists()).unwrap_or(true);
+    let branch = worktree_current_branch(wt_path);
+    let git_state = if opts.include_git_state {
+        inspect_worktree_git_state(wt_path, owner_root.as_deref())
+    } else {
+        crate::worktree::git::WorktreeGitState::default()
+    };
+
+    let (last_activity_utc, inactive_secs, inactive_human) = if opts.include_activity {
+        let last_activity = compute_last_activity(wt_path);
+        let inactive = last_activity
+            .map(|t| inactive_duration(t, now))
+            .unwrap_or_default();
+        let utc = last_activity.map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+        (utc, inactive.as_secs(), format_age(inactive))
+    } else {
+        (None, 0, "0m".to_string())
+    };
+    let disk_bytes = if opts.include_disk_bytes {
+        allocated_dir_bytes(wt_path)
+    } else {
+        0
+    };
+
+    WorktreeEntry {
+        repo_id,
+        slug,
+        path: wt_path.display().to_string(),
+        main_repo_root: owner_root.map(|p| p.display().to_string()),
+        branch,
+        last_activity_utc,
+        inactive_secs,
+        inactive_human,
+        dirty: git_state.dirty,
+        unpushed: git_state.unpushed,
+        inspection_failed: git_state.inspection_failed,
+        disk_bytes,
+        orphaned,
+    }
+}
+
 fn scan_managed_worktrees_with_options(
     caisson_root: &Path,
     repo_filter: Option<&str>,
@@ -326,35 +431,55 @@ fn scan_managed_worktrees_with_options(
     }
 
     let mut results = Vec::new();
-    let repo_dirs: Vec<(String, PathBuf)> = if let Some(rid) = repo_filter {
-        let p = worktrees_base.join(rid);
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-                vec![(rid.to_string(), p)]
+    let top_dirs: Vec<(String, PathBuf)> = fs::read_dir(&worktrees_base)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
             }
-            _ => Vec::new(),
-        }
-    } else {
-        fs::read_dir(&worktrees_base)?
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let meta = fs::symlink_metadata(&p).ok()?;
-                if !meta.file_type().is_symlink() && meta.is_dir() {
-                    let id = e.file_name().to_string_lossy().into_owned();
-                    Some((id, p))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
+            let p = e.path();
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
 
-    for (repo_id, repo_dir) in repo_dirs {
-        let Ok(slug_entries) = fs::read_dir(&repo_dir) else {
+    for (top_name, top_path) in top_dirs {
+        // If a top-level entry under `worktrees/` carries `.git` of its own (e.g. a flat worktree
+        // created with plain `git worktree add /Volumes/caisson/worktrees/<name>` or a full clone),
+        // NEVER descend into its subdirectories. Count it once if it is a linked worktree root.
+        if has_dot_git_entry(&top_path) {
+            if is_linked_worktree_root(&top_path) {
+                let owner_root = owner_repo_root_from_worktree(&top_path);
+                let repo_id = owner_root
+                    .as_deref()
+                    .map(repo_id_for_root)
+                    .unwrap_or_else(|| top_name.clone());
+                if repo_filter.is_none_or(|rid| rid == repo_id) {
+                    results.push(build_worktree_entry(
+                        repo_id, top_name, &top_path, owner_root, now, opts,
+                    ));
+                }
+            }
+            continue;
+        }
+
+        // Standard 2-level `<caisson_root>/worktrees/<repo_id>/<slug>/` layout.
+        if repo_filter.is_some_and(|rid| rid != top_name) {
+            continue;
+        }
+        let Ok(slug_entries) = fs::read_dir(&top_path) else {
             continue;
         };
         for entry in slug_entries.flatten() {
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            if slug.starts_with('.') {
+                continue;
+            }
             let wt_path = entry.path();
             let Ok(wt_meta) = fs::symlink_metadata(&wt_path) else {
                 continue;
@@ -362,47 +487,19 @@ fn scan_managed_worktrees_with_options(
             if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
                 continue;
             }
-            let slug = entry.file_name().to_string_lossy().into_owned();
+            // Only treat a folder as a worktree when it has its own linked-worktree `.git` file.
+            if !is_linked_worktree_root(&wt_path) {
+                continue;
+            }
             let owner_root = owner_repo_root_from_worktree(&wt_path);
-            let orphaned = owner_root.as_ref().map(|r| !r.exists()).unwrap_or(true);
-            let branch = worktree_current_branch(&wt_path);
-            let git_state = if opts.include_git_state {
-                inspect_worktree_git_state(&wt_path, owner_root.as_deref())
-            } else {
-                crate::worktree::git::WorktreeGitState::default()
-            };
-
-            let (last_activity_utc, inactive_secs, inactive_human) = if opts.include_activity {
-                let last_activity = compute_last_activity(&wt_path);
-                let inactive = last_activity
-                    .map(|t| inactive_duration(t, now))
-                    .unwrap_or_default();
-                let utc = last_activity.map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-                (utc, inactive.as_secs(), format_age(inactive))
-            } else {
-                (None, 0, "0m".to_string())
-            };
-            let disk_bytes = if opts.include_disk_bytes {
-                allocated_dir_bytes(&wt_path)
-            } else {
-                0
-            };
-
-            results.push(WorktreeEntry {
-                repo_id: repo_id.clone(),
+            results.push(build_worktree_entry(
+                top_name.clone(),
                 slug,
-                path: wt_path.display().to_string(),
-                main_repo_root: owner_root.map(|p| p.display().to_string()),
-                branch,
-                last_activity_utc,
-                inactive_secs,
-                inactive_human,
-                dirty: git_state.dirty,
-                unpushed: git_state.unpushed,
-                inspection_failed: git_state.inspection_failed,
-                disk_bytes,
-                orphaned,
-            });
+                &wt_path,
+                owner_root,
+                now,
+                opts,
+            ));
         }
     }
 
@@ -447,7 +544,8 @@ pub fn wt_add(config: &CaissonConfig, opts: &WtAddOptions) -> Result<WtAddReport
         &QuotaSnapshot {
             repo_worktrees: repo_wts_count,
             total_worktrees: all_wts.len(),
-            reclaimable_worktrees: 0,
+            repo_reclaimable_worktrees: 0,
+            total_reclaimable_worktrees: 0,
             caisson_used_bytes,
             host_available_bytes,
         },
@@ -455,7 +553,7 @@ pub fn wt_add(config: &CaissonConfig, opts: &WtAddOptions) -> Result<WtAddReport
     ) {
         Ok(outcome) => outcome,
         Err(CaissonError::QuotaExceeded { .. }) => {
-            // Only compute exact reclaimable inactive count when a soft quota is actually hit.
+            // Only compute exact reclaimable inactive counts when a soft quota is actually hit.
             let full_wts = scan_managed_worktrees_with_options(
                 &caisson_root,
                 None,
@@ -467,21 +565,28 @@ pub fn wt_add(config: &CaissonConfig, opts: &WtAddOptions) -> Result<WtAddReport
                 },
             )?;
             let default_inactive = config.default_inactive_duration()?;
-            let reclaimable = full_wts
+            let is_reclaimable = |w: &&WorktreeEntry| {
+                w.inactive_secs >= default_inactive.as_secs()
+                    && !w.inspection_failed
+                    && (!config.prune.protect_dirty || !w.dirty)
+                    && (!config.prune.protect_unpushed || !w.unpushed)
+            };
+            let full_repo_wts_count = full_wts
                 .iter()
-                .filter(|w| {
-                    w.inactive_secs >= default_inactive.as_secs()
-                        && !w.inspection_failed
-                        && (!config.prune.protect_dirty || !w.dirty)
-                        && (!config.prune.protect_unpushed || !w.unpushed)
-                })
+                .filter(|w| w.repo_id == repo.repo_id)
                 .count();
+            let repo_reclaimable = full_wts
+                .iter()
+                .filter(|w| w.repo_id == repo.repo_id && is_reclaimable(w))
+                .count();
+            let total_reclaimable = full_wts.iter().filter(is_reclaimable).count();
             evaluate_add_quotas(
                 config,
                 &QuotaSnapshot {
-                    repo_worktrees: repo_wts_count,
+                    repo_worktrees: full_repo_wts_count,
                     total_worktrees: full_wts.len(),
-                    reclaimable_worktrees: reclaimable,
+                    repo_reclaimable_worktrees: repo_reclaimable,
+                    total_reclaimable_worktrees: total_reclaimable,
                     caisson_used_bytes,
                     host_available_bytes,
                 },
@@ -497,6 +602,12 @@ pub fn wt_add(config: &CaissonConfig, opts: &WtAddOptions) -> Result<WtAddReport
     };
 
     let repo_wt_parent = caisson_root.join("worktrees").join(&repo.repo_id);
+    if has_dot_git_entry(&repo_wt_parent) {
+        return Err(CaissonError::Message(format!(
+            "refusing to create worktree inside '{}' because it is itself a git worktree or repository",
+            repo_wt_parent.display()
+        )));
+    }
     ensure_non_symlink_dir(&repo_wt_parent, "repository worktree directory")?;
     let target_path = repo_wt_parent.join(&slug);
     if target_path.exists() || fs::symlink_metadata(&target_path).is_ok() {
@@ -2702,5 +2813,90 @@ mod tests {
                 donor_stale: true,
             }
         );
+    }
+
+    #[test]
+    fn validate_and_trash_refuses_subfolders_non_git_dirs_and_full_clones() {
+        let dir = tempdir().unwrap();
+        let caisson_root = dir.path().join("caisson-root");
+        let worktrees = caisson_root.join("worktrees");
+        fs::create_dir_all(&worktrees).unwrap();
+        fs::create_dir_all(caisson_root.join(".trash")).unwrap();
+
+        // Create a real git repo and a flat 1-level worktree inside `worktrees/flat-wt`.
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join("docs/guide.md"), "hello\n").unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let flat_wt = worktrees.join("flat-wt");
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "flat-branch",
+                flat_wt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 1. Subfolder inside flat worktree (`worktrees/flat-wt/docs`) MUST be refused.
+        let docs_sub = flat_wt.join("docs");
+        let err = validate_and_trash_managed_worktree(&caisson_root, &docs_sub, true).unwrap_err();
+        assert!(
+            err.to_string().contains("is itself a git worktree"),
+            "unexpected error: {err}"
+        );
+        assert!(docs_sub.exists(), "docs subfolder must remain intact");
+
+        // 2. Even a nested submodule-like `.git` file inside a flat worktree MUST be refused.
+        let nested_submod = flat_wt.join("submod");
+        fs::create_dir_all(&nested_submod).unwrap();
+        fs::write(nested_submod.join(".git"), "gitdir: /nonexistent/submod\n").unwrap();
+        let err =
+            validate_and_trash_managed_worktree(&caisson_root, &nested_submod, true).unwrap_err();
+        assert!(
+            err.to_string().contains("is itself a git worktree"),
+            "unexpected error: {err}"
+        );
+        assert!(nested_submod.exists());
+
+        // 3. Stray non-git folders at depth 1 or depth 2 MUST be refused.
+        let stray_top = worktrees.join("stray-folder");
+        let stray_nested = worktrees.join("repo-bucket/not-a-worktree");
+        fs::create_dir_all(&stray_top).unwrap();
+        fs::create_dir_all(&stray_nested).unwrap();
+        assert!(validate_and_trash_managed_worktree(&caisson_root, &stray_top, true).is_err());
+        assert!(validate_and_trash_managed_worktree(&caisson_root, &stray_nested, true).is_err());
+        assert!(stray_top.exists());
+        assert!(stray_nested.exists());
+
+        // 4. Standalone full git repo (`.git/` directory, not linked worktree file) MUST be refused.
+        let full_clone = worktrees.join("standalone-clone");
+        fs::create_dir_all(full_clone.join(".git")).unwrap();
+        assert!(validate_and_trash_managed_worktree(&caisson_root, &full_clone, true).is_err());
+        assert!(full_clone.exists());
+
+        // 5. Real flat worktree root itself IS allowed.
+        validate_and_trash_managed_worktree(&caisson_root, &flat_wt, true).unwrap();
+        assert!(!flat_wt.exists());
     }
 }
